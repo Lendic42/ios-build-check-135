@@ -12859,57 +12859,6 @@ D*~?}l
 literal 0
 HcmV?d00001
 
-diff --git a/Telegram/Telegram-iOS/LDAppIcon.xcassets/LDDefault.appiconset/LD-76.png b/Telegram/Telegram-iOS/LDAppIcon.xcassets/LDDefault.appiconset/LD-76.png
-new file mode 100644
-index 0000000000000000000000000000000000000000..450d9c2738d733515c9d6c8cf6bb738ad1936e2e
-GIT binary patch
-literal 2154
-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
-
-literal 0
-HcmV?d00001
-
 diff --git a/Telegram/Telegram-iOS/LDBlack.alticon/LDBlack@2x.png b/Telegram/Telegram-iOS/LDBlack.alticon/LDBlack@2x.png
 new file mode 100644
 index 0000000000000000000000000000000000000000..86725b67a7568222b905fc1ae6dd2f6952dcae65
