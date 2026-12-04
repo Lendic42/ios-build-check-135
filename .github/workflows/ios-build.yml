@@ -44,9 +44,23 @@ jobs:
           test -d "/Applications/Xcode_$xcode_version.app/Contents/Developer"
           export DEVELOPER_DIR="/Applications/Xcode_$xcode_version.app/Contents/Developer"
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          xcode_build=$(xcodebuild -version | awk '$1 == "Build" && $2 == "version" { print $3 }')
+          sdk_build=$(xcrun --sdk iphoneos --show-sdk-build-version)
+          test -n "$xcode_build" && test -n "$sdk_build"
+          printf 'iPhoneOS SDK build: %s\n' "$sdk_build"
           printf 'APP_VERSION=%s\nBAZEL_VERSION=%s\nDEVELOPER_DIR=%s\n' "$app_version" "$bazel_version" "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          printf 'BAZEL_CACHE_PREFIX=bazel-ios-v1-%s-%s-%s-%s-\n' "$(uname -m)" "$xcode_build" "$sdk_build" "$bazel_version" >> "$GITHUB_ENV"
           df -h .
+      - name: Restore Bazel compilation cache
+        id: bazel-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/telegram-bazel-disk-cache
+          key: ${{ env.BAZEL_CACHE_PREFIX }}${{ env.UPSTREAM_COMMIT }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.BAZEL_CACHE_PREFIX }}${{ env.UPSTREAM_COMMIT }}-
+            ${{ env.BAZEL_CACHE_PREFIX }}
       - name: Honor the unsigned build flag when collecting bundles
         working-directory: source
         run: |
@@ -62,6 +76,7 @@ jobs:
           path.write_text(source)
           PY
       - name: Compile iPhoneOS arm64
+        id: compile
         working-directory: source
         run: |
           set -euo pipefail
@@ -79,7 +94,15 @@ jobs:
           sed -E 's/^telegram_bundle_id = .*/telegram_bundle_id = "org.example.nextgramport"/' build-system/example-configuration/variables.bzl > "$config/variables.bzl"
           printf '\ntelegram_bazel_path = "%s"\ntelegram_use_xcode_managed_codesigning = False\n' "$bazel_binary" >> "$config/variables.bzl"
           "$bazel_binary" version
-          "$bazel_binary" --output_user_root="$RUNNER_TEMP/telegram-bazel" build //Telegram:Telegram --//Telegram:disableProvisioningProfiles --features=disable_legacy_signing --ios_multi_cpus=arm64 --watchos_cpus=arm64_32 --jobs=3 --compilation_mode=dbg --verbose_failures
+          "$bazel_binary" --output_user_root="$RUNNER_TEMP/telegram-bazel" build //Telegram:Telegram \
+            --disk_cache="$RUNNER_TEMP/telegram-bazel-disk-cache" \
+            --experimental_disk_cache_gc_max_size=7G --experimental_disk_cache_gc_idle_delay=5s \
+            --//Telegram:disableProvisioningProfiles --features=disable_legacy_signing \
+            --ios_multi_cpus=arm64 --watchos_cpus=arm64_32 --jobs=3 --compilation_mode=dbg --verbose_failures
+      - name: Verify and package the unsigned IPA
+        working-directory: source
+        run: |
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           ditto -x -k bazel-bin/Telegram/Telegram.ipa "$RUNNER_TEMP/ipa"
           python3 - "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/artifacts/$BUILD_TARGET-$APP_VERSION-unsigned-iphone-arm64.ipa" <<'PY'
@@ -122,3 +145,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - name: Save Bazel compilation cache
+        if: ${{ !cancelled() && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure') && steps.bazel-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/telegram-bazel-disk-cache
+          key: ${{ env.BAZEL_CACHE_PREFIX }}${{ env.UPSTREAM_COMMIT }}-${{ github.sha }}
