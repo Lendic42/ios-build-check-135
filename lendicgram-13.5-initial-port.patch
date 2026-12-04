@@ -23763,6 +23763,1547 @@ index 1a648b26..baf4f24a 100644
          } else {
              let orientation = captureOrientation?.avCaptureVideoOrientation ?? previewOrientation
              if let additionalDeviceContext = self.additionalDeviceContext {
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index 044aa755..b7de94f8 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -625,10 +625,49 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                     strongSelf.setIsUnreadOnly(false)
+                 }
+                 
+-                if let navigationBarView = strongSelf.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View, let headerPanelsView = navigationBarView.headerPanels as? HeaderPanelContainerComponent.View, let tabsView = headerPanelsView.tabs as? HorizontalTabsComponent.View {
+-                    tabsView.updateTabSwitchFraction(fraction: fraction, isDragging: strongSelf.chatListDisplayNode.mainContainerNode.isSwitchingCurrentItemFilterByDragging, transition: ComponentTransition(transition))
++                if let tabsView = strongSelf.chatListDisplayNode.folderTabsView {
++                    let visibleFraction = ChatListFolderTitleSettings.folderBarSwitchFraction(
++                        fraction,
++                        selected: filter,
++                        entries: containerNode.availableFilters.map(\.id),
++                        allChats: .all,
++                        showsAllChatsTab: strongSelf.chatListDisplayNode.showsAllChatsTabInFolderBar
++                    )
++                    tabsView.updateTabSwitchFraction(fraction: visibleFraction, isDragging: containerNode.isSwitchingCurrentItemFilterByDragging, transition: ComponentTransition(transition))
+                 }
+             }
++            if !self.previewing && !self.isSideList {
++                let folderId = self.chatListDisplayNode.mainContainerNode.currentItemState
++                |> map { $0.filterId }
++                |> distinctUntilChanged
++                self.folderMemoryDisposable = (combineLatest(self.folderMemoryReady.get(), ChatListFolderMemory.signal, folderId)
++                |> deliverOnMainQueue).startStrict(next: { [weak self] ready, enabled, folderId in
++                    guard let self, ready, enabled else {
++                        return
++                    }
++                    ChatListFolderMemory.remember(folderId.map { .filter($0) } ?? .all, accountId: self.context.account.id.int64)
++                })
++                self.storyDrawerDisposable = (ChatListStoryDrawerSettings.signal
++                |> deliverOnMainQueue).startStrict(next: { [weak self] hidden in
++                    guard let self, self.chatListDisplayNode.mainContainerNode.hidesStoryDrawer != hidden else {
++                        return
++                    }
++                    self.chatListDisplayNode.mainContainerNode.setHidesStoryDrawer(hidden)
++                    if let layout = self.validLayout {
++                        self.containerLayoutUpdated(layout, transition: .immediate)
++                    }
++                })
++                self.folderTitlesDisposable = (ChatListFolderTitleSettings.signal
++                |> deliverOnMainQueue).startStrict(next: { [weak self] settings in
++                    guard let self, self.chatListDisplayNode.folderTitles != settings else {
++                        return
++                    }
++                    self.chatListDisplayNode.folderTitles = settings
++                    if let layout = self.validLayout {
++                        self.containerLayoutUpdated(layout, transition: .immediate)
++                    }
++                })
++            }
+             self.reloadFilters()
+         }
+         
+@@ -679,6 +718,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+         self.presentationDataDisposable?.dispose()
+         self.stateDisposable.dispose()
+         self.filterDisposable.dispose()
++        self.folderMemoryDisposable?.dispose()
++        self.folderTitlesDisposable?.dispose()
++        self.storyDrawerDisposable?.dispose()
+         self.featuredFiltersDisposable.dispose()
+         self.activeDownloadsDisposable?.dispose()
+         self.selectAddMemberDisposable.dispose()
+@@ -2174,6 +2216,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+     
+     private weak var storyTooltip: TooltipScreen?
+     fileprivate func maybeDisplayStoryTooltip() {
++        guard self.isNodeLoaded, !self.chatListDisplayNode.mainContainerNode.hidesStoryDrawer else {
++            return
++        }
+         let content = self.updateHeaderContent()
+         if content.secondaryContent != nil {
+             return
+@@ -2194,7 +2239,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                 guard let self else {
+                     return
+                 }
+-                if didDisplay {
++                if didDisplay || self.chatListDisplayNode.mainContainerNode.hidesStoryDrawer {
+                     return
+                 }
+                 
+@@ -3941,6 +3986,10 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+         self.presentInGlobalOverlay(contextController)
+     }
+     
++    private let folderMemoryReady = ValuePromise(false, ignoreRepeated: true)
++    private var folderMemoryDisposable: Disposable?
++    private var folderTitlesDisposable: Disposable?
++    private var storyDrawerDisposable: Disposable?
+     private var initializedFilters = false
+     private func reloadFilters(firstUpdate: (() -> Void)? = nil) {
+         let filterItems = chatListFilterItems(context: self.context)
+@@ -3989,7 +4038,19 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                     firstItemEntryId = .filter(id)
+             }
+             
+-            var selectedEntryId = !strongSelf.initializedFilters ? firstItemEntryId : strongSelf.chatListDisplayNode.mainContainerNode.currentItemFilter
++            let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
++            var selectedEntryId: ChatListFilterTabEntryId
++            if strongSelf.initializedFilters {
++                selectedEntryId = strongSelf.chatListDisplayNode.mainContainerNode.currentItemFilter
++            } else if case .chatList(.root) = strongSelf.location, !strongSelf.previewing, !strongSelf.isSideList {
++                selectedEntryId = ChatListFolderMemory.restoredFilter(
++                    accountId: strongSelf.context.account.id.int64,
++                    availableFilters: resolvedItems.map(\.id),
++                    folderLimit: isPremium == true ? nil : limits.maxFoldersCount
++                ) ?? firstItemEntryId
++            } else {
++                selectedEntryId = firstItemEntryId
++            }
+             var resetCurrentEntry = false
+             if !resolvedItems.contains(where: { $0.id == selectedEntryId }) {
+                 resetCurrentEntry = true
+@@ -4011,7 +4072,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                     selectedEntryId = .all
+                 }
+             }
+-            let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
+             strongSelf.tabContainerData = (resolvedItems, false, filtersLimit)
+             var availableFilters: [ChatListContainerNodeFilter] = []
+             var hasAllChats = false
+@@ -4046,6 +4106,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                     strongSelf.mainReady.set(strongSelf.chatListDisplayNode.mainContainerNode.currentItemNode.ready)
+                 }
+                 strongSelf.initializedFilters = true
++                strongSelf.folderMemoryReady.set(true)
+             }
+             
+             let animated = strongSelf.didSetupTabs
+@@ -7316,8 +7377,9 @@ private final class ChatListLocationContext {
+                     isReorderingTabs,
+                     peerStatus,
+                     parentController.updatedPresentationData.1,
+-                    storyPostingAvailable
+-                ).startStrict(next: { [weak self] networkState, proxy, passcode, stateAndFilterId, isReorderingTabs, peerStatus, presentationData, storyPostingAvailable in
++                    storyPostingAvailable,
++                    ChatListTitleSettings.signal
++                ).startStrict(next: { [weak self] networkState, proxy, passcode, stateAndFilterId, isReorderingTabs, peerStatus, presentationData, storyPostingAvailable, hidePrimaryTitle in
+                     guard let self else {
+                         return
+                     }
+@@ -7330,7 +7392,8 @@ private final class ChatListLocationContext {
+                         isReorderingTabs: isReorderingTabs,
+                         peerStatus: peerStatus,
+                         presentationData: presentationData,
+-                        storyPostingAvailable: storyPostingAvailable
++                        storyPostingAvailable: storyPostingAvailable,
++                        hidePrimaryTitle: hidePrimaryTitle
+                     )
+                 })
+             } else {
+@@ -7600,7 +7663,8 @@ private final class ChatListLocationContext {
+         isReorderingTabs: Bool,
+         peerStatus: NetworkStatusTitle.Status?,
+         presentationData: PresentationData,
+-        storyPostingAvailable: Bool
++        storyPostingAvailable: Bool,
++        hidePrimaryTitle: Bool
+     ) {
+         let defaultTitle: String
+         switch location {
+@@ -7764,6 +7828,7 @@ private final class ChatListLocationContext {
+                 titleContent = NetworkStatusTitle(text: presentationData.strings.State_Updating, activity: true, hasProxy: isRoot && hasProxy, connectsViaProxy: connectsViaProxy, isPasscodeSet: isRoot && isPasscodeSet, isManuallyLocked: isRoot && isManuallyLocked, peerStatus: peerStatus)
+             case .online:
+                 titleContent = NetworkStatusTitle(text: defaultTitle, activity: false, hasProxy: isRoot && hasProxy, connectsViaProxy: connectsViaProxy, isPasscodeSet: isRoot && isPasscodeSet, isManuallyLocked: isRoot && isManuallyLocked, peerStatus: peerStatus)
++                titleContent.isTextHidden = isRoot && hidePrimaryTitle && self.parentController?.previewing == false && self.parentController?.isSideList == false
+             }
+             
+             if titleContent.hasProxy {
+diff --git a/submodules/ChatListUI/Sources/ChatListControllerNode.swift b/submodules/ChatListUI/Sources/ChatListControllerNode.swift
+index 12600a57..6b2b858f 100644
+--- a/submodules/ChatListUI/Sources/ChatListControllerNode.swift
++++ b/submodules/ChatListUI/Sources/ChatListControllerNode.swift
+@@ -99,6 +99,33 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+     
+     var hintUpdatedStoryExpansion: Bool = false
+     var ignoreStoryUnlockedScrolling: Bool = false
++    private(set) var hidesStoryDrawer = false
++
++    var visibleHeaderStories: EngineStorySubscriptions? {
++        guard !self.hidesStoryDrawer, let controller = self.controller, let subscriptions = controller.orderedStorySubscriptions,
++              shouldDisplayStoriesInChatListHeader(storySubscriptions: subscriptions, isHidden: controller.location == .chatList(groupId: .archive)) else {
++            return nil
++        }
++        return subscriptions
++    }
++
++    func setHidesStoryDrawer(_ hidden: Bool) {
++        guard self.hidesStoryDrawer != hidden else {
++            return
++        }
++        self.hidesStoryDrawer = hidden
++        if hidden {
++            let previousInset = self.tempTopInset
++            self.tempTopInset = 0.0
++            self.hintUpdatedStoryExpansion = false
++            self.currentItemNode.startedScrollingAtUpperBound = false
++            if case let .known(offset) = self.currentItemNode.visibleContentOffset(),
++               let target = ChatListStoryDrawerSettings.collapseOffset(currentOffset: offset, temporaryInset: previousInset) {
++                let _ = self.currentItemNode.scrollToOffsetFromTop(target, animated: false)
++            }
++        }
++    }
++
+     var tempTopInset: CGFloat = 0.0 {
+         didSet {
+             for (_, itemNode) in self.itemNodes {
+@@ -114,6 +141,12 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+     
+     public private(set) var transitionFraction: CGFloat = 0.0
+     private var transitionFractionOffset: CGFloat = 0.0
++    private var backdropNode: ASDisplayNode?
++    private var backdropDisposable: Disposable?
++    private var backdropAppearance: ChatListBackdropSettings.Appearance?
++    private var presentedBackdropAppearance: ChatListBackdropSettings.Appearance?
++    private var presentedBackdropIsDark: Bool?
++
+     private var disableItemNodeOperationsWhileAnimating: Bool = false
+     private var validLayout: (layout: ContainerViewLayout, navigationBarHeight: CGFloat, visualNavigationHeight: CGFloat, originalNavigationHeight: CGFloat, cleanNavigationBarHeight: CGFloat, insets: UIEdgeInsets, isReorderingFilters: Bool, isEditing: Bool, inlineNavigationLocation: ChatListControllerLocation?, inlineNavigationTransitionFraction: CGFloat, storiesInset: CGFloat)?
+     
+@@ -272,7 +305,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+             if !self.isInlineMode, itemNode.listNode.isTracking && !self.currentItemNode.startedScrollingAtUpperBound && self.tempTopInset == 0.0 {
+                 if case let .known(value) = offset {
+                     if value < -1.0 {
+-                        if let controller = self.controller, let storySubscriptions = controller.orderedStorySubscriptions, shouldDisplayStoriesInChatListHeader(storySubscriptions: storySubscriptions, isHidden: controller.location == .chatList(groupId: .archive)) {
++                        if self.visibleHeaderStories != nil {
+                             self.currentItemNode.startedScrollingAtUpperBound = true
+                             self.tempTopInset = ChatListNavigationBar.storiesScrollHeight
+                         }
+@@ -316,7 +349,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+             if validLayout.inlineNavigationLocation != nil {
+                 tempTopInset = 0.0
+             } else if self.currentItemNode.startedScrollingAtUpperBound && !self.isInlineMode {
+-                if let controller = self.controller, let storySubscriptions = controller.orderedStorySubscriptions, shouldDisplayStoriesInChatListHeader(storySubscriptions: storySubscriptions, isHidden: controller.location == .chatList(groupId: .archive)) {
++                if self.visibleHeaderStories != nil {
+                     tempTopInset = ChatListNavigationBar.storiesScrollHeight
+                 } else {
+                     tempTopInset = 0.0
+@@ -614,10 +647,48 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+         self.view.addGestureRecognizer(panRecognizer)
+         
+         self.view.layer.addSublayer(self.leftSeparatorLayer)
++        if case .chatList(.root) = self.location, case .chatList = self.chatListMode,
++           !self.previewing && !self.isInlineMode && self.controller?.isSideList != true {
++            self.backdropDisposable = (ChatListBackdropSettings.signal
++            |> deliverOnMainQueue).startStrict(next: { [weak self] appearance in
++                self?.backdropAppearance = appearance
++                self?.updateBackdrop()
++            })
++        }
+     }
+     
+     deinit {
+         self.pendingItemNode?.2.dispose()
++        self.backdropDisposable?.dispose()
++    }
++
++    private func updateBackdrop(transition: ContainedViewLayoutTransition = .immediate) {
++        guard let appearance = self.backdropAppearance, appearance.isEnabled else {
++            self.backdropNode?.removeFromSupernode()
++            self.backdropNode = nil
++            self.presentedBackdropAppearance = nil
++            self.presentedBackdropIsDark = nil
++            return
++        }
++
++        let node: ASDisplayNode
++        if let backdropNode = self.backdropNode {
++            node = backdropNode
++        } else {
++            node = ASDisplayNode(viewBlock: { ChatListBackdropView(frame: .zero) })
++            self.backdropNode = node
++            self.insertSubnode(node, at: 0)
++        }
++
++        let isDark = self.presentationData.theme.overallDarkAppearance
++        if let view = node.view as? ChatListBackdropView,
++           self.presentedBackdropAppearance != appearance || self.presentedBackdropIsDark != isDark {
++            view.update(appearance: appearance, isDark: isDark)
++            self.presentedBackdropAppearance = appearance
++            self.presentedBackdropIsDark = isDark
++        }
++        let size = self.validLayout?.layout.size ?? self.bounds.size
++        transition.updateFrame(node: node, frame: CGRect(origin: .zero, size: size))
+     }
+     
+     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+@@ -918,6 +989,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+         }
+         
+         self.leftSeparatorLayer.backgroundColor = self.presentationData.theme.rootController.navigationBar.separatorColor.cgColor
++        self.updateBackdrop()
+         
+         for (_, itemNode) in self.itemNodes {
+             itemNode.updatePresentationData(presentationData)
+@@ -1193,6 +1265,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
+             transition.updateBackgroundColor(node: self, color: self.presentationData.theme.chatList.backgroundColor)
+         }
+         
++        self.updateBackdrop(transition: transition)
+         self.panRecognizer?.isEnabled = !isEditing
+         
+         transition.updateFrame(layer: self.leftSeparatorLayer, frame: CGRect(origin: CGPoint(x: -UIScreenPixel, y: 0.0), size: CGSize(width: UIScreenPixel, height: layout.size.height)))
+@@ -1456,11 +1529,11 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+         }
+         
+         self.mainContainerNode.canExpandHiddenItems = { [weak self] in
+-            guard let self, let controller = self.controller else {
++            guard let self, self.controller != nil else {
+                 return false
+             }
+-            
+-            if let storySubscriptions = controller.orderedStorySubscriptions, shouldDisplayStoriesInChatListHeader(storySubscriptions: storySubscriptions, isHidden: controller.location == .chatList(groupId: .archive)) {
++
++            if self.mainContainerNode.visibleHeaderStories != nil {
+                 if let navigationBarComponentView = self.navigationBarView.view as? ChatListNavigationBar.View {
+                     if navigationBarComponentView.storiesUnlocked {
+                         return true
+@@ -1590,6 +1663,54 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+         self.searchDisplayController?.updatePresentationData(presentationData)
+     }
+     
++    private var bottomFolderBar: ComponentView<Empty>?
++    private var bottomFolderBarLayout: ChatListBottomFolderBarLayout?
++
++    var folderTabsView: HorizontalTabsComponent.View? {
++        if let bottomPanel = self.bottomFolderBar?.view as? HeaderPanelContainerComponent.View {
++            return bottomPanel.tabs as? HorizontalTabsComponent.View
++        }
++        let navigationBar = self.navigationBarView.view as? ChatListNavigationBar.View
++        return (navigationBar?.headerPanels as? HeaderPanelContainerComponent.View)?.tabs as? HorizontalTabsComponent.View
++    }
++
++    private func updateBottomFolderBar(tabs: AnyComponent<Empty>?, placement: ChatListBottomFolderBarLayout?, transition: ComponentTransition) {
++        guard let tabs, let placement else {
++            self.bottomFolderBar?.view?.removeFromSuperview()
++            self.bottomFolderBar = nil
++            self.bottomFolderBarLayout = nil
++            return
++        }
++
++        let container = self.bottomFolderBar ?? ComponentView<Empty>()
++        self.bottomFolderBar = container
++        let size = container.update(
++            transition: transition,
++            component: AnyComponent(HeaderPanelContainerComponent(theme: self.presentationData.theme, tabs: tabs, panels: [])),
++            environment: {},
++            containerSize: placement.frame.size
++        )
++        if let view = container.view {
++            if view.superview == nil {
++                self.view.addSubview(view)
++                view.frame = placement.frame
++            }
++            transition.setFrame(view: view, frame: CGRect(origin: placement.frame.origin, size: size))
++        }
++        self.bottomFolderBarLayout = placement
++    }
++
++    var folderTitles: ChatListFolderTitleSettings?
++
++    private var isEditingFolderBar: Bool {
++        return self.isReorderingFilters || (self.mainContainerNode.currentItemNode.currentState.editing && !self.didBeginSelectingChatsWhileEditing)
++    }
++
++    var showsAllChatsTabInFolderBar: Bool {
++        let hasFolders = self.controller?.tabContainerData?.0.contains(where: { $0.id != .all }) ?? false
++        return self.folderTitles?.showsAllChatsTab(hasFolders: hasFolders, isEditing: self.isEditingFolderBar) ?? true
++    }
++
+     private func updateNavigationBar(layout: ContainerViewLayout, deferScrollApplication: Bool, transition: ComponentTransition) -> (navigationHeight: CGFloat, storiesInset: CGFloat) {
+         let headerContent = self.controller?.updateHeaderContent()
+         
+@@ -1693,6 +1814,8 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+             )
+         }
+         
++        var bottomTabs: AnyComponent<Empty>?
++        var bottomPlacement: ChatListBottomFolderBarLayout?
+         var navigationHeaderPanels: AnyComponent<Empty>?
+         if self.controller?.tabContainerData != nil || !panels.isEmpty {
+             var tabs: AnyComponent<Empty>?
+@@ -1716,15 +1839,16 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+                 }
+ 
+                 // The folder tabs describe the main list: a forum open inline has no folder of its own.
+-                let selectedTab: HorizontalTabsComponent.Tab.Id
++                let showsAllChatsTab = self.showsAllChatsTabInFolderBar
++                let selectedTab: HorizontalTabsComponent.Tab.Id?
+                 switch self.mainContainerNode.currentItemFilter {
+                 case .all:
+-                    selectedTab = AnyHashable(Int32.min)
++                    selectedTab = showsAllChatsTab ? AnyHashable(Int32.min) : nil
+                 case let .filter(id):
+                     selectedTab = AnyHashable(id)
+                 }
+                 
+-                let isEditing = self.isReorderingFilters || (self.mainContainerNode.currentItemNode.currentState.editing && !self.didBeginSelectingChatsWhileEditing)
++                let isEditing = self.isEditingFolderBar
+                 
+                 if self.mainContainerNode.isUnreadOnly {
+                     panels.insert(HeaderPanelContainerComponent.Panel(
+@@ -1740,23 +1864,31 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+                     ), at: 0)
+                 }
+                 
++                let visibleEntries = showsAllChatsTab ? tabContainerData.0 : tabContainerData.0.filter { $0.id != .all }
+                 tabs = AnyComponent(HorizontalTabsComponent(
+                     context: self.context,
+                     theme: self.presentationData.theme,
+-                    tabs: tabContainerData.0.map { entry -> HorizontalTabsComponent.Tab in
++                    tabs: visibleEntries.map { entry -> HorizontalTabsComponent.Tab in
+                         let id: HorizontalTabsComponent.Tab.Id
+                         let title: HorizontalTabsComponent.Tab.Title
+                         var badge: HorizontalTabsComponent.Tab.Badge?
+                         var accessibilityValue: String?
++                        var accessibilityLabel: String?
+                         var isMainTab = false
+                         switch entry {
+                         case .all:
+                             id = Int32.min
+-                            title = HorizontalTabsComponent.Tab.Title(text: self.presentationData.strings.ChatList_Tabs_All, entities: [], enableAnimations: false)
++                            let fullName = self.presentationData.strings.ChatList_Tabs_AllChats
++                            let visibleName = self.folderTitles?.usesFullAllChatsName == true ? fullName : self.presentationData.strings.ChatList_Tabs_All
++                            title = HorizontalTabsComponent.Tab.Title(text: visibleName, entities: [], enableAnimations: false)
++                            if self.folderTitles?.usesFullAllChatsName == true {
++                                accessibilityLabel = fullName
++                            }
+                             isMainTab = true
+                         case let .filter(idValue, text, unread):
+                             id = AnyHashable(idValue)
+-                            title = HorizontalTabsComponent.Tab.Title(text: text.text, entities: text.entities, enableAnimations: text.enableAnimations)
++                            let width = self.folderTitles?.usesCompactNames == true ? CGFloat(96.0) : nil
++                            title = HorizontalTabsComponent.Tab.Title(text: text.text, entities: text.entities, enableAnimations: text.enableAnimations, maximumWidth: width)
+                             if unread.value != 0 {
+                                 badge = HorizontalTabsComponent.Tab.Badge(
+                                     title: "\(unread.value)",
+@@ -1841,6 +1973,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+                                     self.controller?.askForFilterRemoval(id: id)
+                                 }
+                             },
++                            accessibilityLabel: accessibilityLabel,
+                             accessibilityValue: accessibilityValue,
+                             deleteAccessibilityLabel: self.presentationData.strings.Common_Delete,
+                             contextAccessibilityLabel: self.presentationData.strings.Common_More
+@@ -1852,6 +1985,26 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+                 ))
+             }
+                 
++            if case .chatList(.root) = self.location, self.folderTitles?.placesFoldersAtBottom == true,
++               !self.isEditingFolderBar, self.toolbarData == nil, self.inlineStackContainerNode == nil, tabs != nil {
++                if self.isSearchDisplayControllerActive != nil {
++                    tabs = nil
++                } else {
++                    let bottomEdgeInsets = layout.bottomEdgeSideInsets()
++                    if let placement = ChatListBottomFolderBarLayout(
++                        size: layout.size,
++                        leadingInset: max(layout.safeInsets.left, bottomEdgeInsets.left),
++                        trailingInset: max(layout.safeInsets.right, bottomEdgeInsets.right),
++                        safeBottomInset: layout.safeInsets.bottom,
++                        navigationBottomInset: layout.insets(options: [.input]).bottom
++                    ) {
++                        bottomTabs = tabs
++                        bottomPlacement = placement
++                        tabs = nil
++                    }
++                }
++            }
++
+             navigationHeaderPanels = AnyComponent(HeaderPanelContainerComponent(
+                 theme: self.presentationData.theme,
+                 tabs: tabs,
+@@ -1859,6 +2012,8 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+             ))
+         }
+         
++        self.updateBottomFolderBar(tabs: bottomTabs, placement: bottomPlacement, transition: transition)
++
+         // A forum's side list: its top topic icons as tags, right under the search field, in and out of the search.
+         var searchAccessory: AnyComponent<Empty>?
+         defer {
+@@ -1884,11 +2039,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+             // A thread list, like a forum's: stories would take the header's title.
+             effectiveStorySubscriptions = nil
+         } else {
+-            if let controller = self.controller, let storySubscriptions = controller.orderedStorySubscriptions, shouldDisplayStoriesInChatListHeader(storySubscriptions: storySubscriptions, isHidden: controller.location == .chatList(groupId: .archive)) {
+-                effectiveStorySubscriptions = controller.orderedStorySubscriptions
+-            } else {
+-                effectiveStorySubscriptions = EngineStorySubscriptions(accountItem: nil, items: [], hasMoreToken: nil)
+-            }
++            effectiveStorySubscriptions = self.mainContainerNode.visibleHeaderStories ?? EngineStorySubscriptions(accountItem: nil, items: [], hasMoreToken: nil)
+         }
+         
+         // iPhone Duo: the header's back and icon buttons go into the side strip, above the vertical tab
+@@ -2028,7 +2179,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+             offset = 0.0
+         }
+         
+-        var allowAvatarsExpansion: Bool = true
++        var allowAvatarsExpansion = !self.mainContainerNode.hidesStoryDrawer
+         if !self.mainContainerNode.currentItemNode.startedScrollingAtUpperBound && !self.tempAllowAvatarExpansion {
+             if let navigationBarComponentView = self.navigationBarView.view as? ChatListNavigationBar.View {
+                 if !navigationBarComponentView.storiesUnlocked {
+@@ -2065,8 +2216,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+             return
+         }
+         
+-        if let controller = self.controller, let storySubscriptions = controller.orderedStorySubscriptions, shouldDisplayStoriesInChatListHeader(storySubscriptions: storySubscriptions, isHidden: controller.location == .chatList(groupId: .archive)) {
+-            let _ = storySubscriptions
++        if self.mainContainerNode.visibleHeaderStories != nil {
+         
+             self.tempAllowAvatarExpansion = true
+             self.tempDisableStoriesAnimations = !animated
+@@ -2097,6 +2247,9 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+         
+         var insets = layout.insets(options: [.input])
+         insets.top += navigationBarHeight
++        if let placement = self.bottomFolderBarLayout {
++            insets.bottom = max(insets.bottom, placement.listBottomInset)
++        }
+         insets.left += layout.safeInsets.left
+         insets.right += layout.safeInsets.right
+         
+@@ -2208,6 +2361,9 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+         
+         var childrenLayout = layout
+         childrenLayout.intrinsicInsets = UIEdgeInsets(top: visualNavigationHeight, left: childrenLayout.intrinsicInsets.left, bottom: childrenLayout.intrinsicInsets.bottom, right: childrenLayout.intrinsicInsets.right)
++        if let placement = self.bottomFolderBarLayout {
++            childrenLayout.intrinsicInsets.bottom = max(childrenLayout.intrinsicInsets.bottom, placement.listBottomInset)
++        }
+         self.controller?.presentationContext.containerLayoutUpdated(childrenLayout, transition: transition)
+         
+         transition.updateFrame(node: self.mainContainerNode, frame: CGRect(origin: CGPoint(), size: layout.size))
+@@ -2443,7 +2599,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+             
+             if let controller = self.controller {
+                 if let peerId = overscrollSelectedId {
+-                    if self.allowOverscrollStoryExpansion && self.inlineStackContainerNode == nil && isPrimary {
++                    if self.allowOverscrollStoryExpansion && !self.mainContainerNode.hidesStoryDrawer && self.inlineStackContainerNode == nil && isPrimary {
+                         let timestamp = CACurrentMediaTime()
+                         if let _ = self.currentOverscrollStoryExpansionTimestamp {
+                         } else {
+@@ -2462,16 +2618,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+                     }
+                 } else {
+                     if !overscrollHiddenChatItemsAllowed {
+-                        var manuallyAllow = false
+-                        
+-                        if isPrimary {
+-                            if let storySubscriptions = controller.orderedStorySubscriptions, shouldDisplayStoriesInChatListHeader(storySubscriptions: storySubscriptions, isHidden: controller.location == .chatList(groupId: .archive)) {
+-                            } else {
+-                                manuallyAllow = true
+-                            }
+-                        } else {
+-                            manuallyAllow = true
+-                        }
++                        let manuallyAllow = !isPrimary || self.mainContainerNode.visibleHeaderStories == nil
+                         
+                         if manuallyAllow, case let .known(value) = offset, value + listView.tempTopInset <= -40.0 {
+                             overscrollHiddenChatItemsAllowed = true
+@@ -2530,7 +2677,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+     
+     private func didBeginInteractiveDragging(listView: ListView, isPrimary: Bool) {
+         if isPrimary {
+-            if let chatListNode = listView as? ChatListNode, !chatListNode.hasItemsToBeRevealed() {
++            if !self.mainContainerNode.hidesStoryDrawer, let chatListNode = listView as? ChatListNode, !chatListNode.hasItemsToBeRevealed() {
+                 self.allowOverscrollStoryExpansion = true
+             } else {
+                 self.allowOverscrollStoryExpansion = false
+diff --git a/submodules/ChatListUI/Sources/ChatListFolderMemory.swift b/submodules/ChatListUI/Sources/ChatListFolderMemory.swift
+new file mode 100644
+index 00000000..f5d26570
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/ChatListFolderMemory.swift
+@@ -0,0 +1,59 @@
++import Foundation
++import ChatListFilterTabContainerNode
++import SwiftSignalKit
++
++public enum ChatListFolderMemory {
++    private static let enabledKey = "ChatAppearance.RememberLastFolder"
++    private static let updates = ValuePromise(UserDefaults.standard.bool(forKey: enabledKey), ignoreRepeated: true)
++
++    static var isEnabled: Bool {
++        return UserDefaults.standard.bool(forKey: self.enabledKey)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setEnabled(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.enabledKey)
++        self.updates.set(value)
++    }
++
++    private static func folderKey(accountId: Int64) -> String {
++        return "ChatAppearance.LastFolder." + String(accountId)
++    }
++
++    static func remember(_ selection: ChatListFilterTabEntryId, accountId: Int64) {
++        guard self.isEnabled else {
++            return
++        }
++        let value: String
++        switch selection {
++        case .all:
++            value = "all"
++        case let .filter(id):
++            value = String(id)
++        }
++        let key = self.folderKey(accountId: accountId)
++        if UserDefaults.standard.string(forKey: key) != value {
++            UserDefaults.standard.set(value, forKey: key)
++        }
++    }
++
++    static func restoredFilter(accountId: Int64, availableFilters: [ChatListFilterTabEntryId], folderLimit: Int32?) -> ChatListFilterTabEntryId? {
++        guard self.isEnabled, let value = UserDefaults.standard.string(forKey: self.folderKey(accountId: accountId)) else {
++            return nil
++        }
++        if value == "all" {
++            return availableFilters.contains(.all) ? .all : nil
++        }
++        guard let id = Int32(value) else {
++            return nil
++        }
++        let folders = availableFilters.filter { $0 != .all }
++        if let position = folders.firstIndex(of: .filter(id)), position < Int(folderLimit ?? Int32.max) {
++            return .filter(id)
++        }
++        return nil
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/ChatListFolderTitleSettings.swift b/submodules/ChatListUI/Sources/ChatListFolderTitleSettings.swift
+new file mode 100644
+index 00000000..87785cd7
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/ChatListFolderTitleSettings.swift
+@@ -0,0 +1,58 @@
++import Foundation
++import SwiftSignalKit
++
++public struct ChatListFolderTitleSettings: Equatable {
++    public enum Option: String {
++        case compactNames
++        case fullAllChatsName
++        case hideAllChatsTab
++        case placeFoldersAtBottom
++
++        fileprivate var key: String {
++            return "ChatAppearance.FolderTitles." + self.rawValue
++        }
++    }
++
++    public let usesCompactNames: Bool
++    public let usesFullAllChatsName: Bool
++    public let hidesAllChatsTab: Bool
++    public let placesFoldersAtBottom: Bool
++
++    static var current: ChatListFolderTitleSettings {
++        return ChatListFolderTitleSettings(
++            usesCompactNames: UserDefaults.standard.bool(forKey: Option.compactNames.key),
++            usesFullAllChatsName: UserDefaults.standard.bool(forKey: Option.fullAllChatsName.key),
++            hidesAllChatsTab: UserDefaults.standard.bool(forKey: Option.hideAllChatsTab.key),
++            placesFoldersAtBottom: UserDefaults.standard.bool(forKey: Option.placeFoldersAtBottom.key)
++        )
++    }
++
++    private static let updates = ValuePromise(ChatListFolderTitleSettings.current, ignoreRepeated: true)
++
++    public static var signal: Signal<ChatListFolderTitleSettings, NoError> {
++        return self.updates.get()
++    }
++
++    public static func set(_ option: Option, value: Bool) {
++        UserDefaults.standard.set(value, forKey: option.key)
++        self.updates.set(self.current)
++    }
++
++    func showsAllChatsTab(hasFolders: Bool, isEditing: Bool) -> Bool {
++        return !self.hidesAllChatsTab || !hasFolders || isEditing
++    }
++
++    static func folderBarSwitchFraction<Id: Equatable>(_ fraction: CGFloat, selected: Id, entries: [Id], allChats: Id, showsAllChatsTab: Bool) -> CGFloat {
++        guard !showsAllChatsTab, fraction != 0.0 else {
++            return fraction
++        }
++        guard selected != allChats, let index = entries.firstIndex(of: selected) else {
++            return 0.0
++        }
++        let target = index + (fraction > 0.0 ? 1 : -1)
++        if entries.indices.contains(target), entries[target] == allChats {
++            return 0.0
++        }
++        return fraction
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListAvatarShapeSettings.swift b/submodules/ChatListUI/Sources/Node/ChatListAvatarShapeSettings.swift
+new file mode 100644
+index 00000000..c1def8b2
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListAvatarShapeSettings.swift
+@@ -0,0 +1,24 @@
++import Foundation
++import SwiftSignalKit
++
++public enum ChatListAvatarShapeSettings {
++    private static let key = "ChatAppearance.ChatListRoundedSquareAvatars"
++    private static let enabled = ValuePromise(ChatListAvatarShapeSettings.isEnabled, ignoreRepeated: true)
++
++    public static var isEnabled: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.enabled.get()
++    }
++
++    public static func setEnabled(_ enabled: Bool) {
++        UserDefaults.standard.set(enabled, forKey: self.key)
++        self.enabled.set(enabled)
++    }
++
++    static func videoCornerRadius(diameter: CGFloat, roundedSquare: Bool) -> CGFloat {
++        return diameter * (roundedSquare ? 0.25 : 0.5)
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListBackdropSettings.swift b/submodules/ChatListUI/Sources/Node/ChatListBackdropSettings.swift
+new file mode 100644
+index 00000000..55d62e24
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListBackdropSettings.swift
+@@ -0,0 +1,82 @@
++import Foundation
++import UIKit
++import SwiftSignalKit
++
++public enum ChatListBackdropSettings {
++    public enum ColorSlot: String, CaseIterable {
++        case base
++        case left
++        case right
++
++        var defaultRGB: Int {
++            switch self {
++            case .base: return 0x171820
++            case .left: return 0x434c91
++            case .right: return 0x854960
++            }
++        }
++    }
++
++    public struct Appearance: Equatable {
++        public let isEnabled: Bool
++        private let colors: [String: Int]
++
++        fileprivate init(defaults: UserDefaults) {
++            self.isEnabled = defaults.bool(forKey: ChatListBackdropSettings.enabledKey)
++            self.colors = defaults.dictionary(forKey: ChatListBackdropSettings.colorsKey) as? [String: Int] ?? [:]
++        }
++
++        public func rgb(_ slot: ColorSlot) -> Int {
++            guard let value = self.colors[slot.rawValue], (0 ... 0xffffff).contains(value) else {
++                return slot.defaultRGB
++            }
++            return value
++        }
++
++        public func hex(_ slot: ColorSlot) -> String {
++            return String(format: "#%06X", self.rgb(slot))
++        }
++
++        public func color(_ slot: ColorSlot) -> UIColor {
++            let value = self.rgb(slot)
++            return UIColor(red: CGFloat(value >> 16 & 255) / 255.0, green: CGFloat(value >> 8 & 255) / 255.0, blue: CGFloat(value & 255) / 255.0, alpha: 1.0)
++        }
++    }
++
++    private static let enabledKey = "ChatAppearance.ChatListBackdrop"
++    private static let colorsKey = "ChatAppearance.ChatListBackdropColors"
++    private static let value = ValuePromise(ChatListBackdropSettings.current, ignoreRepeated: true)
++
++    public static var current: Appearance {
++        return Appearance(defaults: .standard)
++    }
++
++    public static var signal: Signal<Appearance, NoError> {
++        return self.value.get()
++    }
++
++    public static func setEnabled(_ enabled: Bool) {
++        UserDefaults.standard.set(enabled, forKey: self.enabledKey)
++        self.value.set(self.current)
++    }
++
++    public static func setColor(_ color: UIColor, for slot: ColorSlot) {
++        var red: CGFloat = 0.0
++        var green: CGFloat = 0.0
++        var blue: CGFloat = 0.0
++        guard color.getRed(&red, green: &green, blue: &blue, alpha: nil) else {
++            return
++        }
++        let components = [red, green, blue].map { Int((min(1.0, max(0.0, $0)) * 255.0).rounded()) }
++        let value = components[0] << 16 | components[1] << 8 | components[2]
++        var colors = UserDefaults.standard.dictionary(forKey: self.colorsKey) as? [String: Int] ?? [:]
++        colors[slot.rawValue] = value
++        UserDefaults.standard.set(colors, forKey: self.colorsKey)
++        self.value.set(self.current)
++    }
++
++    public static func resetColors() {
++        UserDefaults.standard.removeObject(forKey: self.colorsKey)
++        self.value.set(self.current)
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListBackdropView.swift b/submodules/ChatListUI/Sources/Node/ChatListBackdropView.swift
+new file mode 100644
+index 00000000..c3089ac8
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListBackdropView.swift
+@@ -0,0 +1,60 @@
++import UIKit
++
++final class ChatListBackdropView: UIView {
++    private let leftSpot = CAGradientLayer()
++    private let rightSpot = CAGradientLayer()
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.isUserInteractionEnabled = false
++        self.accessibilityElementsHidden = true
++
++        self.configure(self.leftSpot, center: CGPoint(x: 0.08, y: 0.22), edge: CGPoint(x: 0.90, y: 0.62))
++        self.configure(self.rightSpot, center: CGPoint(x: 0.94, y: 0.68), edge: CGPoint(x: 0.13, y: 1.08))
++    }
++
++    required init?(coder: NSCoder) {
++        return nil
++    }
++
++    private func configure(_ spot: CAGradientLayer, center: CGPoint, edge: CGPoint) {
++        spot.type = .radial
++        spot.startPoint = center
++        spot.endPoint = edge
++        spot.locations = [0.0, 0.47, 1.0]
++        self.layer.addSublayer(spot)
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        self.leftSpot.frame = self.bounds
++        self.rightSpot.frame = self.bounds
++        CATransaction.commit()
++    }
++
++    func update(appearance: ChatListBackdropSettings.Appearance, isDark: Bool) {
++        let base = appearance.color(.base)
++        var r: CGFloat = 0.0
++        var g: CGFloat = 0.0
++        var b: CGFloat = 0.0
++        _ = base.getRed(&r, green: &g, blue: &b, alpha: nil)
++        let brightest = max(r, g, b)
++        let weight = isDark ? min(1.0, 0.25 / max(0.25, brightest)) : 0.12
++        let lift = isDark ? 0.0 : 1.0 - weight
++        self.backgroundColor = UIColor(red: lift + r * weight, green: lift + g * weight, blue: lift + b * weight, alpha: 1.0)
++
++        // Keep the text contrast of the current list theme when changing colors.
++        let strength: CGFloat = isDark ? 0.26 : 0.09
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        self.leftSpot.colors = self.spotColors(appearance.color(.left), strength: strength)
++        self.rightSpot.colors = self.spotColors(appearance.color(.right), strength: strength)
++        CATransaction.commit()
++    }
++
++    private func spotColors(_ color: UIColor, strength: CGFloat) -> [CGColor] {
++        return [color.withAlphaComponent(strength).cgColor, color.withAlphaComponent(strength * 0.50).cgColor, color.withAlphaComponent(0.0).cgColor]
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListBottomFolderBarLayout.swift b/submodules/ChatListUI/Sources/Node/ChatListBottomFolderBarLayout.swift
+new file mode 100644
+index 00000000..0ae68ff8
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListBottomFolderBarLayout.swift
+@@ -0,0 +1,20 @@
++import Foundation
++
++struct ChatListBottomFolderBarLayout {
++    static let height: CGFloat = 40.0
++    static let gap: CGFloat = 6.0
++
++    let frame: CGRect
++    let listBottomInset: CGFloat
++
++    init?(size: CGSize, leadingInset: CGFloat, trailingInset: CGFloat, safeBottomInset: CGFloat, navigationBottomInset: CGFloat) {
++        let bottomInset = max(safeBottomInset, navigationBottomInset)
++        let width = size.width - leadingInset - trailingInset
++        let minY = size.height - bottomInset - Self.gap - Self.height
++        guard width >= 220.0, minY >= 150.0 else {
++            return nil
++        }
++        self.frame = CGRect(x: leadingInset, y: minY, width: width, height: Self.height)
++        self.listBottomInset = bottomInset + Self.gap + Self.height + Self.gap
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListCardLayout.swift b/submodules/ChatListUI/Sources/Node/ChatListCardLayout.swift
+new file mode 100644
+index 00000000..4ee5aa6a
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListCardLayout.swift
+@@ -0,0 +1,23 @@
++import CoreGraphics
++
++struct ChatListCardLayout {
++    let frame: CGRect
++    let cornerRadius: CGFloat
++
++    init?(row: CGRect, leftInset: CGFloat, rightInset: CGFloat) {
++        let left = max(8.0, leftInset + 4.0)
++        let right = max(8.0, rightInset + 4.0)
++        let width = row.width - left - right
++        let height = row.height - 4.0
++        guard width >= 160.0, height >= 40.0 else {
++            return nil
++        }
++
++        self.frame = CGRect(x: row.minX + left, y: row.minY + 2.0, width: width, height: height)
++        self.cornerRadius = 16.0
++    }
++
++    func visible(enabled: Bool, revealOffset: CGFloat, hasRevealControls: Bool) -> Self? {
++        return enabled && revealOffset.isZero && !hasRevealControls ? self : nil
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListCardSettings.swift b/submodules/ChatListUI/Sources/Node/ChatListCardSettings.swift
+new file mode 100644
+index 00000000..5bb92893
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListCardSettings.swift
+@@ -0,0 +1,16 @@
++import Foundation
++import SwiftSignalKit
++
++public enum ChatListCardSettings {
++    private static let key = "ChatAppearance.ChatListCards"
++    private static let enabled = ValuePromise(UserDefaults.standard.bool(forKey: key), ignoreRepeated: true)
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.enabled.get()
++    }
++
++    public static func setEnabled(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.key)
++        self.enabled.set(value)
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListDensitySettings.swift b/submodules/ChatListUI/Sources/Node/ChatListDensitySettings.swift
+new file mode 100644
+index 00000000..cc3e0d9e
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListDensitySettings.swift
+@@ -0,0 +1,29 @@
++import Foundation
++import SwiftSignalKit
++
++public enum ChatListDensitySettings {
++    private static let key = "ChatAppearance.CompactChatListRows"
++    private static let compact = ValuePromise(ChatListDensitySettings.isEnabled, ignoreRepeated: true)
++
++    public static var isEnabled: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.compact.get()
++    }
++
++    public static func setEnabled(_ enabled: Bool) {
++        UserDefaults.standard.set(enabled, forKey: self.key)
++        self.compact.set(enabled)
++    }
++
++    static func rowGeometry(standardHeight: CGFloat, standardTop: CGFloat, textHeight: CGFloat, avatarDiameter: CGFloat, compact: Bool) -> (height: CGFloat, textTop: CGFloat) {
++        guard compact else {
++            return (standardHeight, standardTop)
++        }
++        let minimumHeight = max(60.0, avatarDiameter + 8.0, textHeight + standardTop + 4.0)
++        let saving = min(6.0, max(0.0, standardHeight - minimumHeight))
++        return (standardHeight - saving, max(0.0, standardTop - floor(saving * 0.5)))
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListItem.swift b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+index fda06c0c..2ac86191 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListItem.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+@@ -1582,6 +1582,27 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+         }
+     }
+     
++    private struct RowAppearance {
++        let normalFrame: CGRect
++        let highlightFrame: CGRect
++        let backgroundColor: UIColor
++        let hidesSeparator: Bool
++        let cardLayout: ChatListCardLayout
++        let cardColor: UIColor
++    }
++
++    private var rowAppearance: RowAppearance?
++    private var avatarShapeDisposable: Disposable?
++    private var applyChatListAvatarShape: ((Bool, Bool) -> Void)?
++    private var usesRoundedSquareAvatar = false
++
++    private var chatListCardsEnabled = false
++    private var chatListCardsDisposable: Disposable?
++    private var swipeSettings: ChatListSwipeSettings?
++    private var swipeSettingsDisposable: Disposable?
++    private var customizableSwipeActions: (left: [ItemListRevealOption], right: [ItemListRevealOption])?
++    private var isUpdatingSwipeActions = false
++
+     public private(set) var item: ChatListItem?
+     
+     private let backgroundNode: ASDisplayNode
+@@ -2089,6 +2110,65 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+ 
+     deinit {
+         self.cachedDataDisposable.dispose()
++        self.chatListCardsDisposable?.dispose()
++        self.avatarShapeDisposable?.dispose()
++        self.swipeSettingsDisposable?.dispose()
++    }
++
++    private func configureSwipeActions(item: ChatListItem, left: [ItemListRevealOption], right: [ItemListRevealOption]) {
++        let actions = item.editing ? (left: [], right: []) : (left: left, right: right)
++        let enableAnimations = item.context.sharedContext.energyUsageSettings.fullTranslucency
++        if !item.editing, !item.interaction.isSideListMode, !item.interaction.isSearchMode,
++           case .chatList = item.chatListLocation, case .chatList = item.index,
++           case .auto? = item.enabledContextActions, case let .peer(peerData) = item.content,
++           peerData.customMessageListData == nil, !peerData.displayAsMessage {
++            self.customizableSwipeActions = actions
++            if self.swipeSettingsDisposable == nil {
++                self.swipeSettings = ChatListSwipeSettings.current
++                self.swipeSettingsDisposable = (ChatListSwipeSettings.signal
++                |> deliverOnMainQueue).start(next: { [weak self] settings in
++                    guard let self, let previousSettings = self.swipeSettings, settings != previousSettings else {
++                        return
++                    }
++                    self.swipeSettings = settings
++                    if let actions = self.customizableSwipeActions, let item = self.item {
++                        let previous = self.filteredSwipeActions(actions, settings: previousSettings)
++                        let updated = self.filteredSwipeActions(actions, settings: settings)
++                        if previous != updated {
++                            if !self.revealOffset.isZero {
++                                // Cancelling an extended swipe can dispatch its selection synchronously.
++                                self.isUpdatingSwipeActions = true
++                                self.setRevealOptionsOpened(false, animated: false)
++                                self.isUpdatingSwipeActions = false
++                                self.revealOptionsInteractivelyClosed()
++                            }
++                            self.setRevealOptions(updated, enableAnimations: item.context.sharedContext.energyUsageSettings.fullTranslucency)
++                        }
++                    }
++                })
++            }
++        } else {
++            self.customizableSwipeActions = nil
++        }
++
++        let visibleActions: (left: [ItemListRevealOption], right: [ItemListRevealOption])
++        if let actions = self.customizableSwipeActions, let settings = self.swipeSettings {
++            visibleActions = self.filteredSwipeActions(actions, settings: settings)
++        } else {
++            visibleActions = actions
++        }
++        self.setRevealOptions(visibleActions, enableAnimations: enableAnimations)
++        if !self.customAnimationInProgress {
++            let hidesAllRightActions = !actions.right.isEmpty && visibleActions.right.isEmpty
++            self.setRevealOptionsOpened(item.hasActiveRevealControls && !hidesAllRightActions, animated: true)
++        }
++    }
++
++    private func filteredSwipeActions(_ actions: (left: [ItemListRevealOption], right: [ItemListRevealOption]), settings: ChatListSwipeSettings) -> (left: [ItemListRevealOption], right: [ItemListRevealOption]) {
++        return (
++            left: settings.filtering(actions.left) { $0.key == RevealOptionKey.delete.rawValue },
++            right: settings.filtering(actions.right) { $0.key == RevealOptionKey.delete.rawValue }
++        )
+     }
+     
+     override public func secondaryAction(at point: CGPoint) {
+@@ -2101,6 +2181,14 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+     func setupItem(item: ChatListItem, synchronousLoads: Bool) {
+         let previousItem = self.item
+         self.item = item
++        self.applyChatListAvatarShape = nil
++        self.usesRoundedSquareAvatar = false
++        defer {
++            if self.applyChatListAvatarShape == nil {
++                self.avatarShapeDisposable?.dispose()
++                self.avatarShapeDisposable = nil
++            }
++        }
+         
+         var storyState: ChatListItemContent.StoryState?
+         if case let .peer(peerData) = item.content {
+@@ -2306,23 +2394,53 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                     self.avatarNode.font = avatarPlaceholderFont(size: avatarFontSize)
+                 }
+             }
+-            let avatarClipStyle: AvatarNodeClipStyle
++            let stockClipStyle: AvatarNodeClipStyle
+             if peerIsMonoforum {
+-                avatarClipStyle = .bubble
++                stockClipStyle = .bubble
+             } else if isForumAvatar {
+-                avatarClipStyle = .roundedRect
++                stockClipStyle = .roundedRect
+             } else {
+-                avatarClipStyle = .round
++                stockClipStyle = .round
+             }
+ 
+-            if item.useCommunityViewLayout {
+-                self.avatarNode.setPeer(context: item.context, theme: item.baseTheme ?? item.presentationData.theme, peer: avatarPeer, overrideImage: overrideImage, emptyColor: item.presentationData.theme.list.mediaPlaceholderColor, clipStyle: avatarClipStyle, synchronousLoad: synchronousLoads, displayDimensions: CGSize(width: avatarDiameter, height: avatarDiameter), cutoutRect: nil)
+-            } else if avatarPeer.smallProfileImage != nil && overrideImage == nil {
+-                self.avatarNode.setPeerV2(context: item.context, theme: item.presentationData.theme, peer: avatarPeer, overrideImage: overrideImage, emptyColor: item.presentationData.theme.list.mediaPlaceholderColor, clipStyle: avatarClipStyle, synchronousLoad: synchronousLoads, displayDimensions: CGSize(width: avatarDiameter, height: avatarDiameter))
++            let applyAvatarShape: (Bool, Bool) -> Void = { [weak self] isRoundedSquare, synchronousLoads in
++                guard let self else {
++                    return
++                }
++                self.usesRoundedSquareAvatar = isRoundedSquare
++                let clipStyle: AvatarNodeClipStyle = isRoundedSquare ? .roundedRect : stockClipStyle
++                let displaySize = CGSize(width: avatarDiameter, height: avatarDiameter)
++                if item.useCommunityViewLayout {
++                    self.avatarNode.setPeer(context: item.context, theme: item.presentationData.theme, peer: avatarPeer, overrideImage: overrideImage, emptyColor: item.presentationData.theme.list.mediaPlaceholderColor, clipStyle: clipStyle, synchronousLoad: synchronousLoads, displayDimensions: displaySize, cutoutRect: nil)
++                } else if avatarPeer.smallProfileImage != nil && overrideImage == nil {
++                    self.avatarNode.setPeerV2(context: item.context, theme: item.presentationData.theme, peer: avatarPeer, overrideImage: overrideImage, emptyColor: item.presentationData.theme.list.mediaPlaceholderColor, clipStyle: clipStyle, synchronousLoad: synchronousLoads, displayDimensions: displaySize)
++                } else {
++                    self.avatarNode.setPeer(context: item.context, theme: item.presentationData.theme, peer: avatarPeer, overrideImage: overrideImage, emptyColor: item.presentationData.theme.list.mediaPlaceholderColor, clipStyle: clipStyle, synchronousLoad: synchronousLoads, displayDimensions: CGSize(width: 60.0, height: 60.0))
++                }
++            }
++
++            if case .chatList = item.chatListLocation, case .chatList = item.index,
++               case let .peer(peerData) = item.content, peerData.customMessageListData == nil,
++               !item.interaction.isSideListMode, !item.interaction.isSearchMode, !displayAsMessage, !item.useCommunityViewLayout, stockClipStyle == .round, overrideImage == nil {
++                self.applyChatListAvatarShape = applyAvatarShape
++                applyAvatarShape(ChatListAvatarShapeSettings.isEnabled, synchronousLoads)
++                if self.avatarShapeDisposable == nil {
++                    self.avatarShapeDisposable = (ChatListAvatarShapeSettings.signal
++                    |> deliverOnMainQueue).start(next: { [weak self] enabled in
++                        guard let self, self.usesRoundedSquareAvatar != enabled, let applyAvatarShape = self.applyChatListAvatarShape else {
++                            return
++                        }
++                        applyAvatarShape(enabled, false)
++                        if !self.avatarNode.bounds.isEmpty {
++                            self.avatarNode.updateSize(size: self.avatarNode.bounds.size)
++                            self.updateVideoVisibility()
++                        }
++                    })
++                }
+             } else {
+-                self.avatarNode.setPeer(context: item.context, theme: item.baseTheme ?? item.presentationData.theme, peer: avatarPeer, overrideImage: overrideImage, emptyColor: item.presentationData.theme.list.mediaPlaceholderColor, clipStyle: avatarClipStyle, synchronousLoad: synchronousLoads, displayDimensions: CGSize(width: 60.0, height: 60.0))
++                applyAvatarShape(false, synchronousLoads)
+             }
+-            
++
+             if peer.isPremium && peer.id != item.context.account.peerId {
+                 let context = item.context
+                 self.cachedDataDisposable.set((context.account.postbox.peerView(id: peer.id)
+@@ -2478,6 +2596,19 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+         self.separatorNode.isHidden = self.separatorBaseIsHidden || self.reallyHighlighted || nextIsHighlighted
+     }
+     
++    private func updateRowAppearance(transition: ContainedViewLayoutTransition, revealOffset: CGFloat) {
++        guard let appearance = self.rowAppearance else {
++            return
++        }
++        let card = appearance.cardLayout.visible(enabled: self.chatListCardsEnabled, revealOffset: revealOffset, hasRevealControls: self.isRevealOptionsActive)
++        transition.updateFrame(node: self.backgroundNode, frame: card?.frame ?? appearance.normalFrame)
++        transition.updateCornerRadius(node: self.backgroundNode, cornerRadius: card?.cornerRadius ?? 0.0)
++        transition.updateBackgroundColor(node: self.backgroundNode, color: card == nil ? appearance.backgroundColor : appearance.cardColor)
++        self.revealOptionsHighlightedBackgroundRestingCornerRadius = card?.cornerRadius ?? 0.0
++        self.updateRevealOptionsHighlightedBackgroundFrame(self.highlightedBackgroundNode, frame: card?.frame ?? appearance.highlightFrame, transition: transition, aboveNodes: [self.separatorNode, self.backgroundNode])
++        self.separatorNode.isHidden = appearance.hidesSeparator || card != nil
++    }
++
+     public func updateIsHighlighted(transition: ContainedViewLayoutTransition) {
+         defer {
+             self.updateSideListSeparatorVisibility()
+@@ -3735,7 +3866,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                 
+                 let timestamp = Int32(CFAbsoluteTimeGetCurrent() + NSTimeIntervalSince1970)
+                 
+-                dateText = stringForRelativeTimestamp(strings: item.presentationData.strings, relativeTimestamp: topIndex.timestamp, relativeTo: timestamp, dateTimeFormat: item.presentationData.dateTimeFormat)
++                dateText = stringForRelativeTimestamp(strings: item.presentationData.strings, relativeTimestamp: topIndex.timestamp, relativeTo: timestamp, dateTimeFormat: item.presentationData.dateTimeFormat, withSeconds: item.presentationData.dateTimeFormat.showMessageTimestampSeconds)
+             } else {
+                 dateText = ""
+             }
+@@ -4472,9 +4603,23 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                 itemHeight += authorSpacing
+             }
+                         
++            let usesCompactHeight: Bool
++            if item.presentationData.usesCompactRows, case .chatList = item.index,
++               case let .peer(peerData) = item.content, peerData.customMessageListData == nil, !peerData.displayAsMessage,
++               itemTags.isEmpty, forumThreads.isEmpty, item.presentationData.fontSize.itemListBaseFontSize <= 17.0,
++               !item.interaction.isSideListMode, !item.interaction.isSearchMode, !item.editing, !item.hiddenOffset, !item.useCommunityViewLayout, item.interaction.inlineNavigationLocation == nil {
++                usesCompactHeight = true
++            } else {
++                usesCompactHeight = false
++            }
++            let topPadding = floor(item.presentationData.fontSize.itemListBaseFontSize * 8.0 / 17.0)
++            let authorHeight = authorLayout.height.isZero ? 0.0 : authorLayout.height - 3.0
++            let textHeight = titleLayout.size.height - 2.0 + authorHeight + textLayout.size.height
++            let rowGeometry = ChatListDensitySettings.rowGeometry(standardHeight: itemHeight, standardTop: topPadding, textHeight: textHeight, avatarDiameter: avatarDiameter, compact: usesCompactHeight)
++            itemHeight = rowGeometry.height
+             // A side-list row centers its title and preview between the paddings.
+             let sideListContentOffset: CGFloat = (item.isSideListCompactPeerRow || (item.interaction.isSideListMode && item.interaction.isInlineMode)) ? 4.0 : 0.0
+-            let rawContentRect = CGRect(origin: CGPoint(x: 2.0, y: layoutOffset + floor(item.presentationData.fontSize.itemListBaseFontSize * 8.0 / 17.0) + sideListContentOffset), size: CGSize(width: rawContentWidth, height: itemHeight - 12.0 - 9.0))
++            let rawContentRect = CGRect(origin: CGPoint(x: 2.0, y: layoutOffset + rowGeometry.textTop + sideListContentOffset), size: CGSize(width: rawContentWidth, height: itemHeight - 12.0 - 9.0))
+             
+             let insets = ChatListItemNode.insets(first: first, last: last, firstWithHeader: firstWithHeader)
+             var heightOffset: CGFloat = 0.0
+@@ -5946,7 +6091,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                     strongSelf.separatorBaseIsHidden = strongSelf.separatorNode.isHidden
+                     strongSelf.updateSideListSeparatorVisibility()
+                     
+-                    transition.updateFrame(node: strongSelf.backgroundNode, frame: CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: layout.contentSize.width, height: itemHeight)))
++                    let rowFrame = CGRect(origin: .zero, size: CGSize(width: layout.contentSize.width, height: itemHeight))
+                     let backgroundColor: UIColor
+                     let highlightedBackgroundColor: UIColor
+                     if item.selected {
+@@ -5970,12 +6115,6 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                         highlightedBackgroundColor = theme.itemHighlightedBackgroundColor
+                     }
+                     
+-                    if animated {
+-                        transition.updateBackgroundColor(node: strongSelf.backgroundNode, color: backgroundColor)
+-                    } else {
+-                        strongSelf.backgroundNode.backgroundColor = backgroundColor
+-                    }
+-                    
+                     if let inlineNavigationLocation = item.interaction.inlineNavigationLocation {
+                         transition.updateAlpha(node: strongSelf.backgroundNode, alpha: 1.0 - inlineNavigationLocation.progress)
+                     } else {
+@@ -5995,7 +6134,42 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                     } else {
+                         strongSelf.revealOptionsHighlightedBackgroundRestingCornerRadius = 0.0
+                     }
+-                    strongSelf.updateRevealOptionsHighlightedBackgroundFrame(strongSelf.highlightedBackgroundNode, frame: highlightedBackgroundFrame, aboveNodes: [strongSelf.separatorNode, strongSelf.backgroundNode])
++                    if case .chatList(.root) = item.chatListLocation, case .chatList = item.index,
++                       case let .peer(peerData) = item.content, peerData.customMessageListData == nil,
++                       !item.interaction.isSideListMode, !item.interaction.isSearchMode, !item.editing, !item.hiddenOffset, !item.useCommunityViewLayout, item.interaction.inlineNavigationLocation == nil,
++                       let cardLayout = ChatListCardLayout(row: rowFrame, leftInset: params.leftInset, rightInset: params.rightInset) {
++                        let cardColor = item.selected || isPinned ? backgroundColor : theme.itemBackgroundColor.mixedWith(theme.titleColor, alpha: 0.055)
++                        strongSelf.rowAppearance = RowAppearance(normalFrame: rowFrame, highlightFrame: highlightedBackgroundFrame, backgroundColor: backgroundColor, hidesSeparator: strongSelf.separatorNode.isHidden, cardLayout: cardLayout, cardColor: cardColor)
++                        if strongSelf.chatListCardsDisposable == nil {
++                            strongSelf.chatListCardsDisposable = (ChatListCardSettings.signal
++                            |> deliverOnMainQueue).start(next: { [weak strongSelf] enabled in
++                                guard let strongSelf, strongSelf.chatListCardsEnabled != enabled else {
++                                    return
++                                }
++                                strongSelf.chatListCardsEnabled = enabled
++                                strongSelf.updateRowAppearance(transition: .immediate, revealOffset: strongSelf.revealOffset)
++                            })
++                        }
++                    } else {
++                        strongSelf.rowAppearance = nil
++                        strongSelf.chatListCardsDisposable?.dispose()
++                        strongSelf.chatListCardsDisposable = nil
++                        strongSelf.chatListCardsEnabled = false
++                    }
++                    if strongSelf.chatListCardsEnabled {
++                        strongSelf.updateRowAppearance(transition: transition, revealOffset: strongSelf.revealOffset)
++                    } else {
++                        strongSelf.updateRevealOptionsHighlightedBackgroundFrame(strongSelf.highlightedBackgroundNode, frame: highlightedBackgroundFrame, aboveNodes: [strongSelf.separatorNode, strongSelf.backgroundNode])
++                        transition.updateFrame(node: strongSelf.backgroundNode, frame: rowFrame)
++                        if !strongSelf.backgroundNode.cornerRadius.isZero {
++                            transition.updateCornerRadius(node: strongSelf.backgroundNode, cornerRadius: 0.0)
++                        }
++                        if animated {
++                            transition.updateBackgroundColor(node: strongSelf.backgroundNode, color: backgroundColor)
++                        } else {
++                            strongSelf.backgroundNode.backgroundColor = backgroundColor
++                        }
++                    }
+                     
+                     if let peerPresence = peerPresence {
+                         strongSelf.peerPresenceManager?.reset(presence: EnginePeer.Presence(status: peerPresence.status, lastActivity: 0), isOnline: online)
+@@ -6003,14 +6177,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                     
+                     strongSelf.updateLayout(size: CGSize(width: layout.contentSize.width, height: itemHeight), leftInset: params.leftInset, rightInset: params.rightInset)
+                     
+-                    if item.editing {
+-                        strongSelf.setRevealOptions((left: [], right: []), enableAnimations: item.context.sharedContext.energyUsageSettings.fullTranslucency)
+-                    } else {
+-                        strongSelf.setRevealOptions((left: peerLeftRevealOptions, right: peerRevealOptions), enableAnimations: item.context.sharedContext.energyUsageSettings.fullTranslucency)
+-                    }
+-                    if !strongSelf.customAnimationInProgress {
+-                        strongSelf.setRevealOptionsOpened(item.hasActiveRevealControls, animated: true)
+-                    }
++                    strongSelf.configureSwipeActions(item: item, left: peerLeftRevealOptions, right: peerRevealOptions)
+                     
+                     strongSelf.accessibilityIsPinned = item.isPinned && promoInfo == nil
+                     strongSelf.accessibilityIsMuted = isMuted
+@@ -6186,7 +6353,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+         self.avatarVideoNode?.updateVisibility(isVisible)
+       
+         if let videoNode = self.avatarVideoNode {
+-            videoNode.updateLayout(size: self.avatarNode.frame.size, cornerRadius: self.avatarNode.frame.size.width / 2.0, transition: .immediate)
++            let size = self.avatarNode.frame.size
++            let radius = ChatListAvatarShapeSettings.videoCornerRadius(diameter: size.width, roundedSquare: self.usesRoundedSquareAvatar)
++            videoNode.updateLayout(size: size, cornerRadius: radius, transition: .immediate)
+             videoNode.frame = self.avatarNode.bounds
+         }
+     }
+@@ -6196,9 +6365,15 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+ 
+         transition.updateBounds(node: self.contextContainer, bounds: self.contextContainer.frame.offsetBy(dx: -offset, dy: 0.0))
+ 
++        if self.chatListCardsEnabled {
++            self.updateRowAppearance(transition: transition, revealOffset: offset)
++        }
+     }
+ 
+     override public func revealOptionsSurfaceUpdated(progress: CGFloat) {
++        if self.chatListCardsEnabled {
++            self.updateRowAppearance(transition: .immediate, revealOffset: self.revealOffset)
++        }
+         self.updateIsHighlighted(transition: .immediate)
+     }
+ 
+@@ -6266,7 +6441,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+     }
+ 
+     override public func revealOptionSelected(_ option: ItemListRevealOption, animated: Bool) {
+-        guard let item = self.item else {
++        guard !self.isUpdatingSwipeActions, let item = self.item else {
+             return
+         }
+         
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListNode.swift b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
+index ab60a3b2..ba3fbb7d 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListNode.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
+@@ -1624,6 +1624,7 @@ public final class ChatListNode: ListViewImpl {
+     private var pollFilterUpdatesDisposable: Disposable?
+     private var chatFilterUpdatesDisposable: Disposable?
+     private var updateIsMainTabDisposable: Disposable?
++    private var compactRowsDisposable: Disposable?
+     
+     public var scrollHeightTopInset: CGFloat {
+         didSet {
+@@ -1691,7 +1692,13 @@ public final class ChatListNode: ListViewImpl {
+             isSelecting = true
+         }
+         
+-        self.currentState = ChatListNodeState(presentationData: ChatListPresentationData(theme: theme, fontSize: fontSize, strings: strings, dateTimeFormat: dateTimeFormat, nameSortOrder: nameSortOrder, nameDisplayOrder: nameDisplayOrder, disableAnimations: disableAnimations), editing: isSelecting, peerIdWithRevealedOptions: nil, selectedPeerIds: Set(), foundPeers: [], selectedPeerMap: [:], selectedAdditionalCategoryIds: Set(), peerInputActivities: nil, pendingRemovalItemIds: Set(), pendingClearHistoryPeerIds: Set(), hiddenItemShouldBeTemporaryRevealed: false, hiddenPsaPeerId: nil, selectedThreadIds: Set(), archiveStoryState: nil)
++        let supportsCompactRows: Bool
++        if case .chatList = location, case .chatList = mode, !previewing && !isInlineMode {
++            supportsCompactRows = true
++        } else {
++            supportsCompactRows = false
++        }
++        self.currentState = ChatListNodeState(presentationData: ChatListPresentationData(theme: theme, fontSize: fontSize, strings: strings, dateTimeFormat: dateTimeFormat, nameSortOrder: nameSortOrder, nameDisplayOrder: nameDisplayOrder, disableAnimations: disableAnimations, usesCompactRows: supportsCompactRows && ChatListDensitySettings.isEnabled), editing: isSelecting, peerIdWithRevealedOptions: nil, selectedPeerIds: Set(), foundPeers: [], selectedPeerMap: [:], selectedAdditionalCategoryIds: Set(), peerInputActivities: nil, pendingRemovalItemIds: Set(), pendingClearHistoryPeerIds: Set(), hiddenItemShouldBeTemporaryRevealed: false, hiddenPsaPeerId: nil, selectedThreadIds: Set(), archiveStoryState: nil)
+         self.statePromise = ValuePromise(self.currentState, ignoreRepeated: true)
+         
+         self.theme = theme
+@@ -3500,6 +3507,20 @@ public final class ChatListNode: ListViewImpl {
+             return strongSelf.isSelectionGestureEnabled
+         }
+         self.view.addGestureRecognizer(selectionRecognizer)
++        if supportsCompactRows {
++            self.compactRowsDisposable = (ChatListDensitySettings.signal
++            |> deliverOnMainQueue).start(next: { [weak self] enabled in
++                guard let self, self.currentState.presentationData.usesCompactRows != enabled else {
++                    return
++                }
++                self.updateState { state in
++                    var state = state
++                    let data = state.presentationData
++                    state.presentationData = ChatListPresentationData(theme: data.theme, fontSize: data.fontSize, strings: data.strings, dateTimeFormat: data.dateTimeFormat, nameSortOrder: data.nameSortOrder, nameDisplayOrder: data.nameDisplayOrder, disableAnimations: data.disableAnimations, usesCompactRows: enabled)
++                    return state
++                }
++            })
++        }
+     }
+     
+     // The rows' unread counters are on screen while the list is in a window: a screen pushed over it, another tab or a
+@@ -3522,6 +3543,7 @@ public final class ChatListNode: ListViewImpl {
+         self.pollFilterUpdatesDisposable?.dispose()
+         self.chatFilterUpdatesDisposable?.dispose()
+         self.updateIsMainTabDisposable?.dispose()
++        self.compactRowsDisposable?.dispose()
+     }
+     
+     func updateFilter(_ filter: ChatListFilter?) {
+@@ -3652,7 +3674,7 @@ public final class ChatListNode: ListViewImpl {
+     }
+     
+     public func updateThemeAndStrings(theme: PresentationTheme, fontSize: PresentationFontSize, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameSortOrder: PresentationPersonNameOrder, nameDisplayOrder: PresentationPersonNameOrder, disableAnimations: Bool) {
+-        if theme !== self.currentState.presentationData.theme || strings !== self.currentState.presentationData.strings || dateTimeFormat != self.currentState.presentationData.dateTimeFormat {
++        if theme !== self.currentState.presentationData.theme || strings !== self.currentState.presentationData.strings || dateTimeFormat != self.currentState.presentationData.dateTimeFormat || fontSize != self.currentState.presentationData.fontSize {
+             self.theme = theme
+             if self.keepTopItemOverscrollBackground != nil {
+                 self.keepTopItemOverscrollBackground = ListViewKeepTopItemOverscrollBackground(color:  theme.chatList.pinnedItemBackgroundColor, direction: true)
+@@ -3661,7 +3683,7 @@ public final class ChatListNode: ListViewImpl {
+             
+             self.updateState { state in
+                 var state = state
+-                state.presentationData = ChatListPresentationData(theme: theme, fontSize: fontSize, strings: strings, dateTimeFormat: dateTimeFormat, nameSortOrder: nameSortOrder, nameDisplayOrder: nameDisplayOrder, disableAnimations: disableAnimations)
++                state.presentationData = ChatListPresentationData(theme: theme, fontSize: fontSize, strings: strings, dateTimeFormat: dateTimeFormat, nameSortOrder: nameSortOrder, nameDisplayOrder: nameDisplayOrder, disableAnimations: disableAnimations, usesCompactRows: state.presentationData.usesCompactRows)
+                 return state
+             }
+         }
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListPresentationData.swift b/submodules/ChatListUI/Sources/Node/ChatListPresentationData.swift
+index 5c7f1190..a2fb38a8 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListPresentationData.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListPresentationData.swift
+@@ -11,8 +11,9 @@ public final class ChatListPresentationData {
+     public let nameSortOrder: PresentationPersonNameOrder
+     public let nameDisplayOrder: PresentationPersonNameOrder
+     public let disableAnimations: Bool
++    let usesCompactRows: Bool
+     
+-    public init(theme: PresentationTheme, fontSize: PresentationFontSize, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameSortOrder: PresentationPersonNameOrder, nameDisplayOrder: PresentationPersonNameOrder, disableAnimations: Bool) {
++    public init(theme: PresentationTheme, fontSize: PresentationFontSize, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameSortOrder: PresentationPersonNameOrder, nameDisplayOrder: PresentationPersonNameOrder, disableAnimations: Bool, usesCompactRows: Bool = false) {
+         self.theme = theme
+         self.fontSize = fontSize
+         self.strings = strings
+@@ -20,5 +21,6 @@ public final class ChatListPresentationData {
+         self.nameSortOrder = nameSortOrder
+         self.nameDisplayOrder = nameDisplayOrder
+         self.disableAnimations = disableAnimations
++        self.usesCompactRows = usesCompactRows
+     }
+ }
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListStoryDrawerSettings.swift b/submodules/ChatListUI/Sources/Node/ChatListStoryDrawerSettings.swift
+new file mode 100644
+index 00000000..0de4f305
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListStoryDrawerSettings.swift
+@@ -0,0 +1,20 @@
++import Foundation
++import SwiftSignalKit
++
++public enum ChatListStoryDrawerSettings {
++    private static let key = "ChatAppearance.HideRootStoryDrawer"
++    private static let hidden = ValuePromise(UserDefaults.standard.bool(forKey: ChatListStoryDrawerSettings.key), ignoreRepeated: true)
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.hidden.get()
++    }
++
++    public static func setHidden(_ hidden: Bool) {
++        UserDefaults.standard.set(hidden, forKey: self.key)
++        self.hidden.set(hidden)
++    }
++
++    static func collapseOffset(currentOffset: CGFloat, temporaryInset: CGFloat) -> CGFloat? {
++        return temporaryInset > 0.0 && currentOffset < 0.0 ? 0.0 : nil
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListSwipeSettings.swift b/submodules/ChatListUI/Sources/Node/ChatListSwipeSettings.swift
+new file mode 100644
+index 00000000..cf0b3e13
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListSwipeSettings.swift
+@@ -0,0 +1,44 @@
++import Foundation
++import SwiftSignalKit
++
++public struct ChatListSwipeSettings: Equatable {
++    public enum Option: String {
++        case disableActions
++        case hideDeleteAction
++
++        fileprivate var key: String {
++            return "ChatAppearance.ChatListSwipe." + self.rawValue
++        }
++    }
++
++    public let disablesActions: Bool
++    public let hidesDeleteAction: Bool
++
++    public static var current: ChatListSwipeSettings {
++        return ChatListSwipeSettings(
++            disablesActions: UserDefaults.standard.bool(forKey: Option.disableActions.key),
++            hidesDeleteAction: UserDefaults.standard.bool(forKey: Option.hideDeleteAction.key)
++        )
++    }
++
++    private static let updates = ValuePromise(ChatListSwipeSettings.current, ignoreRepeated: true)
++
++    public static var signal: Signal<ChatListSwipeSettings, NoError> {
++        return self.updates.get()
++    }
++
++    public static func set(_ option: Option, value: Bool) {
++        UserDefaults.standard.set(value, forKey: option.key)
++        self.updates.set(self.current)
++    }
++
++    func filtering<Action>(_ actions: [Action], isDelete: (Action) -> Bool) -> [Action] {
++        if self.disablesActions {
++            return []
++        }
++        if self.hidesDeleteAction {
++            return actions.filter { !isDelete($0) }
++        }
++        return actions
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListTitleSettings.swift b/submodules/ChatListUI/Sources/Node/ChatListTitleSettings.swift
+new file mode 100644
+index 00000000..30298ec3
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/Node/ChatListTitleSettings.swift
+@@ -0,0 +1,16 @@
++import Foundation
++import SwiftSignalKit
++
++public enum ChatListTitleSettings {
++    private static let key = "ChatAppearance.HidePrimaryChatListTitle"
++    private static let hidden = ValuePromise(UserDefaults.standard.bool(forKey: ChatListTitleSettings.key), ignoreRepeated: true)
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.hidden.get()
++    }
++
++    public static func setHidden(_ hidden: Bool) {
++        UserDefaults.standard.set(hidden, forKey: self.key)
++        self.hidden.set(hidden)
++    }
++}
 diff --git a/submodules/ChatMessageBackground/BUILD b/submodules/ChatMessageBackground/BUILD
 index e3df6623..685d0249 100644
 --- a/submodules/ChatMessageBackground/BUILD
@@ -24706,6 +26247,232 @@ index 00000000..0db79e84
 +        self.hidden.set(hidden)
 +    }
 +}
+diff --git a/submodules/TabBarUI/Sources/TabBarContollerNode.swift b/submodules/TabBarUI/Sources/TabBarContollerNode.swift
+index 128c538e..720e98a8 100644
+--- a/submodules/TabBarUI/Sources/TabBarContollerNode.swift
++++ b/submodules/TabBarUI/Sources/TabBarContollerNode.swift
+@@ -8,6 +8,7 @@ import ComponentDisplayAdapters
+ import TabBarComponent
+ import TabBarLayout
+ import GlassControls
++import SwiftSignalKit
+ 
+ final class TabBarControllerNode: ASDisplayNode {
+     private struct Params: Equatable {
+@@ -69,6 +70,15 @@ final class TabBarControllerNode: ASDisplayNode {
+     private let activateSearch: () -> Void
+     private let deactivateSearch: () -> Void
+     
++    private var showsOnlySelectedTitle = TabBarGeometrySettings.currentShowsOnlySelectedTitle
++    private var tabPreferencesDisposable: Disposable?
++    private var sizing = TabBarGeometrySettings.currentSizing
++    private var material = TabBarGeometrySettings.currentMaterial
++    private var emphasizesSelectedTab = TabBarGeometrySettings.currentEmphasizesSelectedTab
++    var sizingUpdated: (() -> Void)?
++    var customizedBottomInset: CGFloat? {
++        return self.sizing.isEnabled && !self.tabBarHidden ? self.currentBottomInset : nil
++    }
+     private(set) var tabBarItems: [TabBarNodeItem] = []
+     private(set) var selectedIndex: Int = 0
+ 
+@@ -169,8 +179,33 @@ final class TabBarControllerNode: ASDisplayNode {
+         
+         //self.addSubnode(self.tabBarNode)
+         //self.addSubnode(self.disabledOverlayNode)
++
++        self.tabPreferencesDisposable = (combineLatest(TabBarGeometrySettings.showsOnlySelectedTitle, TabBarGeometrySettings.sizing, TabBarGeometrySettings.material, TabBarGeometrySettings.emphasizesSelectedTab)
++        |> deliverOnMainQueue).startStrict(next: { [weak self] showsOnlySelectedTitle, sizing, material, emphasizesSelectedTab in
++            guard let self else {
++                return
++            }
++            let didResize = self.sizing != sizing
++            guard didResize || self.showsOnlySelectedTitle != showsOnlySelectedTitle || self.material != material || self.emphasizesSelectedTab != emphasizesSelectedTab else {
++                return
++            }
++            self.showsOnlySelectedTitle = showsOnlySelectedTitle
++            self.sizing = sizing
++            self.material = material
++            self.emphasizesSelectedTab = emphasizesSelectedTab
++            if didResize, let sizingUpdated = self.sizingUpdated {
++                self.layoutResult = nil
++                sizingUpdated()
++            } else {
++                self.requestUpdate()
++            }
++        })
+     }
+-    
++
++    deinit {
++        self.tabPreferencesDisposable?.dispose()
++    }
++
+     override func didLoad() {
+         super.didLoad()
+         
+@@ -268,6 +303,14 @@ final class TabBarControllerNode: ASDisplayNode {
+             tabBarSideInset = sideInset
+         }
+ 
++        let canCustomize = sidePlacement == nil && !isCompact && params.currentControllerSearchState?.isActive != true
++            && !self.view.traitCollection.preferredContentSizeCategory.isAccessibilityCategory
++        let usesCustomSizing = canCustomize && self.sizing.isEnabled
++        let usesEmphasis = canCustomize && self.emphasizesSelectedTab
++        let usesSafeSides = usesCustomSizing || usesEmphasis
++        let leftInset = usesSafeSides ? max(tabBarSideInset, params.layout.safeInsets.left) : tabBarSideInset
++        let rightInset = usesSafeSides ? max(tabBarSideInset, params.layout.safeInsets.right) : tabBarSideInset
++
+         let previousAppliedPlacement = self.tabBarView.view == nil ? nil : self.appliedPlacement
+         let appliedPlacement = TabBarAppliedPlacement(placement: sidePlacement, containerSize: params.layout.size, isHidden: self.tabBarHidden)
+         self.appliedPlacement = appliedPlacement
+@@ -357,24 +400,29 @@ final class TabBarControllerNode: ASDisplayNode {
+                     )
+                 },
+                 selectedId: selectedId,
+-                outerInsets: UIEdgeInsets(top: 0.0, left: tabBarSideInset, bottom: tabBarBottomInset, right: tabBarSideInset),
++                outerInsets: UIEdgeInsets(top: 0.0, left: leftInset, bottom: tabBarBottomInset, right: rightInset),
+                 axis: sidePlacement == nil ? .horizontal : .vertical,
+                 isCompact: isCompact,
+-                usesSystemLayout: !isWide
++                usesSystemLayout: !isWide,
++                showsOnlySelectedTitle: self.showsOnlySelectedTitle,
++                customSizing: usesCustomSizing ? self.sizing : .standard,
++                emphasizesSelectedItem: usesEmphasis,
++                material: self.material
+             )),
+             environment: {},
+-            containerSize: sidePlacement?.frame.size ?? CGSize(width: params.layout.size.width - tabBarSideInset * 2.0, height: 100.0)
++            containerSize: sidePlacement?.frame.size ?? CGSize(width: max(0.0, params.layout.size.width - leftInset - rightInset), height: 100.0)
+         )
+         let tabBarFrame: CGRect
+         if let sidePlacement {
+             tabBarFrame = self.tabBarHidden ? sidePlacement.hiddenFrame(containerWidth: params.layout.size.width) : sidePlacement.frame
+         } else {
++            let unroundedX = (params.layout.size.width - tabBarSize.width + leftInset - rightInset) * 0.5
+             let centeredX: CGFloat
+             if isSystemLayout {
+                 // UIKit rounds the centered bar to pixels half away from zero.
+-                centeredX = floor((params.layout.size.width - tabBarSize.width) * 0.5 * UIScreenScale + 0.5) / UIScreenScale
++                centeredX = floor(unroundedX * UIScreenScale + 0.5) / UIScreenScale
+             } else {
+-                centeredX = floor((params.layout.size.width - tabBarSize.width) * 0.5)
++                centeredX = floor(unroundedX)
+             }
+             tabBarFrame = CGRect(origin: CGPoint(x: centeredX, y: params.layout.size.height - (self.tabBarHidden ? 0.0 : (tabBarSize.height + tabBarBottomInset))), size: tabBarSize)
+         }
+diff --git a/submodules/TabBarUI/Sources/TabBarController.swift b/submodules/TabBarUI/Sources/TabBarController.swift
+index ff6ddbf6..3f5f6b60 100644
+--- a/submodules/TabBarUI/Sources/TabBarController.swift
++++ b/submodules/TabBarUI/Sources/TabBarController.swift
+@@ -313,7 +313,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+                         } else {
+                             tabBarHeight = 49.0 + bottomInset
+                         }
+-                        updatedLayout.intrinsicInsets.bottom = tabBarHeight
++                        updatedLayout.intrinsicInsets.bottom = strongSelf.tabBarControllerNode.customizedBottomInset ?? tabBarHeight
+                     }
+                     
+                     strongSelf.controllers[index].containerLayoutUpdated(updatedLayout, transition: .immediate)
+@@ -386,6 +386,10 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+             self.currentController?.tabBarDeactivateSearch()
+         })
+         
++        self.tabBarControllerNode.sizingUpdated = { [weak self] in
++            self?.updateLayout()
++        }
++
+         let tabSwipeRecognizer = InteractiveTransitionGestureRecognizer(target: self, action: #selector(self.tabSwipeGesture(_:)), allowedDirections: { [weak self] point in
+             guard let self else {
+                 return []
+@@ -1024,7 +1028,7 @@ open class TabBarControllerImpl: ViewController, TabBarController {
+                 tabBarHeight = 49.0 + bottomInset
+             }
+             if !self.tabBarControllerNode.tabBarHidden && self.tabBarControllerNode.sidePlacement(for: layout) == nil {
+-                updatedLayout.intrinsicInsets.bottom = tabBarHeight
++                updatedLayout.intrinsicInsets.bottom = self.tabBarControllerNode.customizedBottomInset ?? tabBarHeight
+             }
+             
+             currentController.containerLayoutUpdated(updatedLayout, transition: .immediate)
+diff --git a/submodules/TabBarUI/Sources/TabBarGeometrySettings.swift b/submodules/TabBarUI/Sources/TabBarGeometrySettings.swift
+new file mode 100644
+index 00000000..26306b5c
+--- /dev/null
++++ b/submodules/TabBarUI/Sources/TabBarGeometrySettings.swift
+@@ -0,0 +1,74 @@
++import Foundation
++import SwiftSignalKit
++import TabBarComponent
++
++public enum TabBarGeometrySettings {
++    private static let widthKey = "TabBar.widthPreset"
++    private static let heightKey = "TabBar.heightPreset"
++    private static let sizingUpdates = ValuePromise(TabBarGeometrySettings.currentSizing, ignoreRepeated: true)
++
++    static var currentSizing: TabBarSizing {
++        let defaults = UserDefaults.standard
++        return TabBarSizing(
++            width: TabBarSizeChoice(rawValue: defaults.integer(forKey: self.widthKey)) ?? .standard,
++            height: TabBarSizeChoice(rawValue: defaults.integer(forKey: self.heightKey)) ?? .standard
++        )
++    }
++
++    public static var sizing: Signal<TabBarSizing, NoError> {
++        return self.sizingUpdates.get()
++    }
++
++    public static func setSize(_ size: TabBarSizeChoice, isWidth: Bool) {
++        UserDefaults.standard.set(size.rawValue, forKey: isWidth ? self.widthKey : self.heightKey)
++        self.sizingUpdates.set(self.currentSizing)
++    }
++
++    private static let emphasisKey = "TabBar.emphasizeSelectedTab"
++    private static let emphasisUpdates = ValuePromise(TabBarGeometrySettings.currentEmphasizesSelectedTab, ignoreRepeated: true)
++
++    static var currentEmphasizesSelectedTab: Bool {
++        return UserDefaults.standard.bool(forKey: self.emphasisKey)
++    }
++
++    public static var emphasizesSelectedTab: Signal<Bool, NoError> {
++        return self.emphasisUpdates.get()
++    }
++
++    public static func setEmphasizesSelectedTab(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.emphasisKey)
++        self.emphasisUpdates.set(value)
++    }
++
++    private static let materialKey = "TabBar.material"
++    private static let materialUpdates = ValuePromise(TabBarGeometrySettings.currentMaterial, ignoreRepeated: true)
++
++    static var currentMaterial: TabBarMaterial {
++        return TabBarMaterial(rawValue: UserDefaults.standard.integer(forKey: self.materialKey)) ?? .systemGlass
++    }
++
++    public static var material: Signal<TabBarMaterial, NoError> {
++        return self.materialUpdates.get()
++    }
++
++    public static func setMaterial(_ material: TabBarMaterial) {
++        UserDefaults.standard.set(material.rawValue, forKey: self.materialKey)
++        self.materialUpdates.set(material)
++    }
++
++    private static let selectedTitleKey = "TabBar.showsOnlySelectedTitle"
++    private static let selectedTitleUpdates = ValuePromise(TabBarGeometrySettings.currentShowsOnlySelectedTitle, ignoreRepeated: true)
++
++    static var currentShowsOnlySelectedTitle: Bool {
++        return UserDefaults.standard.bool(forKey: self.selectedTitleKey)
++    }
++
++    public static var showsOnlySelectedTitle: Signal<Bool, NoError> {
++        return self.selectedTitleUpdates.get()
++    }
++
++    public static func setShowsOnlySelectedTitle(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.selectedTitleKey)
++        self.selectedTitleUpdates.set(value)
++    }
++}
 diff --git a/submodules/TelegramPresentationData/Sources/MessageViewCountSettings.swift b/submodules/TelegramPresentationData/Sources/MessageViewCountSettings.swift
 new file mode 100644
 index 00000000..7e27f8cc
@@ -24856,6 +26623,204 @@ index ed6f4402..f3e3f16d 100644
          "//submodules/SSignalKit/SSignalKit:SSignalKit",
          "//submodules/AsyncDisplayKit:AsyncDisplayKit",
          "//submodules/Display:Display",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/BUILD b/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/BUILD
+index f5b76dea..4b2bedb8 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/BUILD
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/BUILD
+@@ -14,6 +14,8 @@ swift_library(
+         "//submodules/AsyncDisplayKit",
+         "//submodules/TelegramCore",
+         "//submodules/Display",
++        "//submodules/ChatMessageBackground",
++        "//submodules/GlassAppearanceSettings",
+         "//submodules/TelegramPresentationData",
+         "//submodules/AccountContext",
+         "//submodules/WallpaperBackgroundNode",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/ChatMessageActionButtonsNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/ChatMessageActionButtonsNode.swift
+index f6068fda..a12c26ec 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/ChatMessageActionButtonsNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/ChatMessageActionButtonsNode.swift
+@@ -14,6 +14,7 @@ import ComponentDisplayAdapters
+ import EmojiStatusComponent
+ import ChatMessageItemCommon
+ import StaticGlassBackground
++import ChatMessageBackground
+ 
+ private let titleFont = Font.medium(16.0)
+ 
+@@ -81,6 +82,20 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
+     private var backgroundColorNode: ASDisplayNode?
+     private var backgroundColorView: UIImageView?
+     
++    private struct InlineGlassLayout {
++        let frame: CGRect
++        let radius: CGFloat
++        let bottomLeft: CGFloat
++        let bottomRight: CGFloat
++        let isDark: Bool
++    }
++
++    private var inlineGlassLayout: InlineGlassLayout?
++    private var inlineGlassBackground: UIVisualEffectView?
++    private var inlineGlassDisposable: Disposable?
++    private var inlineGlassEnabled = false
++    private var isHighlighted = false
++
+     private var maskPath: CGPath?
+     private var loadingEffectView: TextLoadingEffectView?
+     
+@@ -122,6 +137,7 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
+     
+     deinit {
+         self.progressDisposable?.dispose()
++        self.inlineGlassDisposable?.dispose()
+     }
+     
+     override func didLoad() {
+@@ -138,6 +154,10 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
+                     // No press feedback for a disabled button — it must not read as tappable.
+                     return
+                 }
++                strongSelf.isHighlighted = highlighted
++                if #available(iOS 26.0, *), let glass = strongSelf.inlineGlassBackground as? InlineButtonGlassView {
++                    glass.updateHighlighted(highlighted)
++                }
+                 if let glassView = strongSelf.glassView {
+                     // The capsule dims as the plate does.
+                     if highlighted {
+@@ -179,6 +199,40 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
+         longTapRecognizer.minimumPressDuration = 0.3
+         buttonView.addGestureRecognizer(longTapRecognizer)
+         self.longTapRecognizer = longTapRecognizer
++        if !self.isGlass {
++            self.inlineGlassDisposable = (FrostedTextBubbleSettings.inlineButtonGlassEnabled
++            |> deliverOnMainQueue).startStrict(next: { [weak self] enabled in
++                guard let self, self.inlineGlassEnabled != enabled else {
++                    return
++                }
++                self.inlineGlassEnabled = enabled
++                self.updateInlineGlassBackground(animation: .None)
++            })
++        }
++    }
++
++    private func updateInlineGlassBackground(animation: ListViewItemUpdateAnimation) {
++        if #available(iOS 26.0, *), self.inlineGlassEnabled, let layout = self.inlineGlassLayout {
++            let glass: InlineButtonGlassView
++            if let current = self.inlineGlassBackground as? InlineButtonGlassView {
++                glass = current
++            } else {
++                glass = InlineButtonGlassView()
++                self.inlineGlassBackground = glass
++                self.view.insertSubview(glass, at: 0)
++            }
++            glass.updateAppearance(isDark: layout.isDark)
++            glass.updateCorners(topLeft: layout.radius, topRight: layout.radius, bottomLeft: layout.bottomLeft, bottomRight: layout.bottomRight)
++            glass.updateHighlighted(self.isHighlighted)
++            animation.animator.updateFrame(layer: glass.layer, frame: layout.frame, completion: nil)
++            self.backgroundBlurView?.view.isHidden = true
++            self.backgroundContent?.isHidden = true
++        } else {
++            self.inlineGlassBackground?.removeFromSuperview()
++            self.inlineGlassBackground = nil
++            self.backgroundBlurView?.view.isHidden = self.backgroundContent != nil
++            self.backgroundContent?.isHidden = false
++        }
+     }
+     
+     @objc func buttonPressed() {
+@@ -681,6 +735,17 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
+                         }
+                     }
+                     
++                    if case .disabled = button.action {
++                        node.inlineGlassLayout = nil
++                    } else if button.style?.color == nil && (customInfo?.isEnabled ?? true) {
++                        let bottomLeft = position == .bottomSingle || position == .bottomLeft ? bubbleCorners.mainRadius : bubbleCorners.auxiliaryRadius
++                        let bottomRight = position == .bottomSingle || position == .bottomRight ? bubbleCorners.mainRadius : bubbleCorners.auxiliaryRadius
++                        node.inlineGlassLayout = InlineGlassLayout(frame: rect, radius: bubbleCorners.auxiliaryRadius, bottomLeft: bottomLeft, bottomRight: bottomRight, isDark: theme.theme.overallDarkAppearance)
++                    } else {
++                        node.inlineGlassLayout = nil
++                    }
++                    node.updateInlineGlassBackground(animation: animation)
++
+                     if let color = button.style?.color {
+                         let backgroundColorView: UIImageView
+                         if let current = node.backgroundColorView {
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/InlineButtonGlassView.swift b/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/InlineButtonGlassView.swift
+new file mode 100644
+index 00000000..a7123fef
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageActionButtonsNode/Sources/InlineButtonGlassView.swift
+@@ -0,0 +1,68 @@
++import UIKit
++import GlassAppearanceSettings
++import SwiftSignalKit
++
++@available(iOS 26.0, *)
++final class InlineButtonGlassView: UIVisualEffectView {
++    private let highlightLayer = CALayer()
++    private var usesDimmerGlass = false
++    private var appearanceDisposable: Disposable?
++
++    init() {
++        let glass = UIGlassEffect(style: .clear)
++        glass.isInteractive = false
++        super.init(effect: glass)
++        self.isUserInteractionEnabled = false
++        self.accessibilityElementsHidden = true
++        self.contentView.layer.addSublayer(self.highlightLayer)
++        self.appearanceDisposable = (GlassAppearanceSettings.dimmerGlassSignal
++        |> deliverOnMainQueue).start(next: { [weak self] value in
++            guard let self, self.usesDimmerGlass != value else {
++                return
++            }
++            self.usesDimmerGlass = value
++            self.updateGlassEffect()
++        })
++    }
++
++    required init?(coder: NSCoder) {
++        return nil
++    }
++
++    deinit {
++        self.appearanceDisposable?.dispose()
++    }
++
++    func updateAppearance(isDark: Bool) {
++        let style: UIUserInterfaceStyle = isDark ? .dark : .light
++        if self.overrideUserInterfaceStyle != style {
++            self.overrideUserInterfaceStyle = style
++            self.updateGlassEffect()
++        }
++    }
++
++    private func updateGlassEffect() {
++        let glass = UIGlassEffect(style: .clear)
++        glass.isInteractive = false
++        glass.tintColor = GlassAppearanceSettings.tint(nil, isDark: self.overrideUserInterfaceStyle == .dark, dimmed: self.usesDimmerGlass)
++        self.effect = glass
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        self.highlightLayer.frame = self.contentView.bounds
++    }
++
++    func updateCorners(topLeft: CGFloat, topRight: CGFloat, bottomLeft: CGFloat, bottomRight: CGFloat) {
++        self.cornerConfiguration = .corners(
++            topLeftRadius: .fixed(topLeft),
++            topRightRadius: .fixed(topRight),
++            bottomLeftRadius: .fixed(bottomLeft),
++            bottomRightRadius: .fixed(bottomRight)
++        )
++    }
++
++    func updateHighlighted(_ highlighted: Bool) {
++        self.highlightLayer.backgroundColor = highlighted ? UIColor(white: 1.0, alpha: 0.12).cgColor : nil
++    }
++}
 diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
 index 6013f525..3cd2b507 100644
 --- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
@@ -25279,6 +27244,53 @@ index 00000000..cf215b66
 +        return self.isEnabled && isOwnMessage && canEdit()
 +    }
 +}
+diff --git a/submodules/TelegramUI/Components/ChatListHeaderComponent/Sources/ChatListHeaderComponent.swift b/submodules/TelegramUI/Components/ChatListHeaderComponent/Sources/ChatListHeaderComponent.swift
+index 44d4c393..6f50b5c1 100644
+--- a/submodules/TelegramUI/Components/ChatListHeaderComponent/Sources/ChatListHeaderComponent.swift
++++ b/submodules/TelegramUI/Components/ChatListHeaderComponent/Sources/ChatListHeaderComponent.swift
+@@ -463,12 +463,14 @@ public final class ChatListHeaderComponent: Component {
+                 }
+                 
+                 var primaryTitle = ""
++                var primaryTitleIsHidden = false
+                 var primaryTitleHasLock = false
+                 var primaryTitleHasActivity = false
+                 var primaryTitlePeerStatus: StoryPeerListComponent.PeerStatus?
+                 if let primaryContent = component.primaryContent {
+                     if let chatListTitle = primaryContent.chatListTitle {
+                         primaryTitle = chatListTitle.text
++                        primaryTitleIsHidden = chatListTitle.isTextHidden
+                         primaryTitleHasLock = chatListTitle.isPasscodeSet
+                         primaryTitleHasActivity = chatListTitle.activity
+                         if let peerStatus = chatListTitle.peerStatus {
+@@ -494,6 +496,7 @@ public final class ChatListHeaderComponent: Component {
+                         leftInset: symmetricInset,
+                         rightInset: symmetricInset,
+                         title: primaryTitle,
++                        titleIsHidden: primaryTitleIsHidden,
+                         titleHasLock: primaryTitleHasLock,
+                         titleHasActivity: primaryTitleHasActivity,
+                         titlePeerStatus: primaryTitlePeerStatus,
+diff --git a/submodules/TelegramUI/Components/ChatListTitleView/Sources/ChatListTitleView.swift b/submodules/TelegramUI/Components/ChatListTitleView/Sources/ChatListTitleView.swift
+index fb32b8bc..fd768bd7 100644
+--- a/submodules/TelegramUI/Components/ChatListTitleView/Sources/ChatListTitleView.swift
++++ b/submodules/TelegramUI/Components/ChatListTitleView/Sources/ChatListTitleView.swift
+@@ -21,6 +21,7 @@ public struct NetworkStatusTitle: Equatable {
+     }
+     
+     public var text: String
++    public var isTextHidden: Bool = false
+     public var activity: Bool
+     public var hasProxy: Bool
+     public var connectsViaProxy: Bool
+@@ -83,6 +84,7 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
+         
+         if self._title != oldValue {
+             self.titleNode.attributedText = NSAttributedString(string: self.title.text, font: titleFont, textColor: self.theme.rootController.navigationBar.primaryTextColor)
++            self.titleNode.isHidden = self.title.isTextHidden
+             self.buttonView.accessibilityLabel = self.title.text
+             self.activityIndicator.isHidden = !self.title.activity
+            
 diff --git a/submodules/TelegramUI/Components/ChatTitleView/Sources/CenteredChatHeaderSettings.swift b/submodules/TelegramUI/Components/ChatTitleView/Sources/CenteredChatHeaderSettings.swift
 new file mode 100644
 index 00000000..a89d35c1
@@ -25800,6 +27812,34 @@ index 5ebf3511..1cd59558 100644
                              glassEffectValue.isInteractive = isInteractive
                              glassEffect = glassEffectValue
                          }
+diff --git a/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift b/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift
+index befddbbd..241def93 100644
+--- a/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift
++++ b/submodules/TelegramUI/Components/HorizontalTabsComponent/Sources/HorizontalTabsComponent.swift
+@@ -226,11 +226,13 @@ public final class HorizontalTabsComponent: Component {
+             public let text: String
+             public let entities: [MessageTextEntity]
+             public let enableAnimations: Bool
++            public let maximumWidth: CGFloat?
+             
+-            public init(text: String, entities: [MessageTextEntity], enableAnimations: Bool) {
++            public init(text: String, entities: [MessageTextEntity], enableAnimations: Bool, maximumWidth: CGFloat? = nil) {
+                 self.text = text
+                 self.entities = entities
+                 self.enableAnimations = enableAnimations
++                self.maximumWidth = maximumWidth
+             }
+         }
+         
+@@ -1365,7 +1367,7 @@ private final class ItemComponent: Component {
+                         tintColors: component.tintsTitles ? [component.theme.chat.inputPanel.panelControlColor] : nil
+                     )),
+                     environment: {},
+-                    containerSize: CGSize(width: 300.0, height: 100.0)
++                    containerSize: CGSize(width: title.maximumWidth ?? 300.0, height: 100.0)
+                 )
+             } else if let titleContent = self.titleContent {
+                 self.titleContent = nil
 diff --git a/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift b/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift
 index bd153869..b565fffc 100644
 --- a/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift
@@ -25997,10 +28037,10 @@ index d1f97fdc..b34aa90b 100644
                      cardRows.append(disclosure("powerSaving", icon: PresentationResourcesSettings.powerSaving, title: strings.Settings_PowerSaving, value: .text(isOn ? strings.Settings_PowerSavingOn : strings.Settings_PowerSavingOff), destination: .powerSaving))
 diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/BUILD b/submodules/TelegramUI/Components/Settings/LendicGramSettings/BUILD
 new file mode 100644
-index 00000000..446572cf
+index 00000000..4e0131b0
 --- /dev/null
 +++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/BUILD
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 +
 +swift_library(
@@ -26009,6 +28049,7 @@ index 00000000..446572cf
 +    srcs = glob(["Sources/**/*.swift"]),
 +    deps = [
 +        "//submodules/AccountContext",
++        "//submodules/ChatListUI",
 +        "//submodules/ChatMessageBackground",
 +        "//submodules/Display",
 +        "//submodules/DraftCharacterCounter",
@@ -26017,6 +28058,7 @@ index 00000000..446572cf
 +        "//submodules/SSignalKit/SwiftSignalKit",
 +        "//submodules/TelegramPresentationData",
 +        "//submodules/TabBarUI",
++        "//submodules/TelegramUI/Components/TabBarComponent",
 +        "//submodules/TelegramUI/Components/ChatControllerInteraction",
 +        "//submodules/TelegramUI/Components/ChatTitleView",
 +        "//submodules/TelegramUI/Components/VideoMessageCameraScreen",
@@ -26024,14 +28066,83 @@ index 00000000..446572cf
 +    ],
 +    visibility = ["//visibility:public"],
 +)
+diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift
+new file mode 100644
+index 00000000..77bf95b0
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift
+@@ -0,0 +1,61 @@
++import Foundation
++
++enum LendicGramSettingsSection: Int32, CaseIterable {
++    case glass
++    case profiles
++    case tabs
++    case folders
++    case chatList
++    case messages
++    case input
++    case voice
++    case mediaAndCamera
++    case stories
++
++    func title(inRussian: Bool) -> String {
++        switch self {
++        case .glass: return inRussian ? "Стекло" : "Glass"
++        case .profiles: return inRussian ? "Профили" : "Profiles"
++        case .tabs: return inRussian ? "Нижняя панель" : "Tab Bar"
++        case .folders: return inRussian ? "Папки" : "Folders"
++        case .chatList: return inRussian ? "Список чатов" : "Chat List"
++        case .messages: return inRussian ? "Сообщения" : "Messages"
++        case .input: return inRussian ? "Ввод" : "Input"
++        case .voice: return inRussian ? "Голосовые" : "Voice Messages"
++        case .mediaAndCamera: return inRussian ? "Медиа и камера" : "Media and Camera"
++        case .stories: return inRussian ? "Истории" : "Stories"
++        }
++    }
++
++    var symbol: String {
++        switch self {
++        case .glass: return "drop"
++        case .profiles: return "person.crop.circle"
++        case .tabs: return "rectangle.bottomthird.inset.filled"
++        case .folders: return "folder"
++        case .chatList: return "list.bullet"
++        case .messages: return "bubble.left"
++        case .input: return "keyboard"
++        case .voice: return "waveform"
++        case .mediaAndCamera: return "camera"
++        case .stories: return "camera.circle"
++        }
++    }
++}
++
++struct LendicGramSettingsSearch {
++    private let terms: [Substring]
++
++    init(query: String) {
++        self.terms = query.split(whereSeparator: \.isWhitespace)
++    }
++
++    var isEmpty: Bool { return self.terms.isEmpty }
++
++    func matches(sectionTitle: String, rowTitle: String) -> Bool {
++        let searchableText = sectionTitle + " " + rowTitle
++        return self.terms.allSatisfy { term in
++            return searchableText.range(of: String(term), options: [.caseInsensitive, .diacriticInsensitive]) != nil
++        }
++    }
++}
 diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
 new file mode 100644
-index 00000000..2479357f
+index 00000000..d2f3c173
 --- /dev/null
 +++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,522 @@
++import UIKit
 +import AccountContext
 +import ChatControllerInteraction
++import ChatListUI
 +import ChatMessageBackground
 +import ChatTitleView
 +import Display
@@ -26039,10 +28150,17 @@ index 00000000..2479357f
 +import GlassAppearanceSettings
 +import ItemListUI
 +import SwiftSignalKit
++import TabBarComponent
 +import TabBarUI
 +import TelegramPresentationData
 +import VideoMessageCameraScreen
 +import VoiceMessagePlaybackSettings
++
++private struct LendicGramSettingsArguments {
++    let updateQuery: (String) -> Void
++    let openSection: (LendicGramSettingsSection) -> Void
++    let chooseOption: (String, LendicGramSettingsEntry.Content) -> Void
++}
 +
 +private struct LendicGramSettingsEntry: ItemListNodeEntry {
 +    enum Option: Int32 {
@@ -26054,10 +28172,52 @@ index 00000000..2479357f
 +        case startRoundVideoWithRearCamera
 +        case preciseProfileLastSeen
 +        case lightMessageOutline
++        case inlineButtonGlass
 +        case dimmerGlass
 +        case keepGlassWhenHot
 +        case hideContactsTab
 +        case centeredChatHeader
++        case chatListCards
++        case compactChatList
++        case roundedSquareAvatars
++        case disableChatSwipes
++        case hideChatSwipeDelete
++        case onlySelectedTabTitle
++        case emphasizedSelectedTab
++        case rememberLastFolder
++        case compactFolderTitles
++        case fullAllChatsTitle
++        case hideAllChatsTab
++        case bottomFolderBar
++        case hideChatListTitle
++        case hideChatListStoryDrawer
++        case chatListBackdrop
++
++        var catalogSection: LendicGramSettingsSection {
++            switch self {
++            case .lightMessageOutline, .inlineButtonGlass, .dimmerGlass, .keepGlassWhenHot:
++                return .glass
++            case .preciseProfileLastSeen:
++                return .profiles
++            case .hideContactsTab, .onlySelectedTabTitle, .emphasizedSelectedTab:
++                return .tabs
++            case .rememberLastFolder, .compactFolderTitles, .fullAllChatsTitle, .hideAllChatsTab, .bottomFolderBar:
++                return .folders
++            case .centeredChatHeader, .chatListCards, .compactChatList, .roundedSquareAvatars,
++                 .disableChatSwipes, .hideChatSwipeDelete, .hideChatListTitle, .chatListBackdrop:
++                return .chatList
++            case .timestampSeconds, .exactViewCounts, .doubleTapMessageEdit:
++                return .messages
++            case .draftCharacterCounter:
++                return .input
++            case .stopAfterVoiceMessage:
++                return .voice
++            case .startRoundVideoWithRearCamera:
++                return .mediaAndCamera
++            case .hideChatListStoryDrawer:
++                return .stories
++            }
++        }
 +
 +        func title(inRussian: Bool) -> String {
 +            switch self {
@@ -26077,6 +28237,8 @@ index 00000000..2479357f
 +                return inRussian ? "Показывать точное время последнего визита в профиле" : "Show Exact Last-Seen Time in Profiles"
 +            case .lightMessageOutline:
 +                return inRussian ? "Светлая обводка сообщений" : "Light Message Outline"
++            case .inlineButtonGlass:
++                return inRussian ? "Стекло для кнопок под сообщениями" : "Glass for Buttons Below Messages"
 +            case .dimmerGlass:
 +                return inRussian ? "Приглушить стекло" : "Dim Glass"
 +            case .keepGlassWhenHot:
@@ -26085,6 +28247,36 @@ index 00000000..2479357f
 +                return inRussian ? "Скрыть вкладку «Контакты»" : "Hide the Contacts Tab"
 +            case .centeredChatHeader:
 +                return inRussian ? "Аватар и имя по центру в чатах" : "Center the Avatar and Name in Chats"
++            case .hideChatSwipeDelete:
++                return inRussian ? "Скрыть «Удалить» при смахивании" : "Hide Delete from Chat Swipe Actions"
++            case .onlySelectedTabTitle:
++                return inRussian ? "Подписывать только активную вкладку" : "Label Only the Selected Tab"
++            case .emphasizedSelectedTab:
++                return inRussian ? "Расширять активную вкладку" : "Widen the Selected Tab"
++            case .rememberLastFolder:
++                return inRussian ? "Запоминать последнюю папку" : "Remember Last Folder"
++            case .compactFolderTitles:
++                return inRussian ? "Компактные названия папок" : "Compact Folder Names"
++            case .fullAllChatsTitle:
++                return inRussian ? "Полное название вкладки «Все чаты»" : "Full Name for the All Chats Tab"
++            case .hideAllChatsTab:
++                return inRussian ? "Скрыть вкладку «Все чаты» в папках" : "Hide All Chats in the Folder Bar"
++            case .bottomFolderBar:
++                return inRussian ? "Показывать папки снизу" : "Show Folders at the Bottom"
++            case .hideChatListTitle:
++                return inRussian ? "Скрыть заголовок «Чаты»" : "Hide the Chats Title"
++            case .hideChatListStoryDrawer:
++                return inRussian ? "Скрыть шторку историй в списке чатов" : "Hide the Story Drawer in Chats"
++            case .chatListBackdrop:
++                return inRussian ? "Цветной фон списка чатов" : "Custom Chat List Background"
++            case .disableChatSwipes:
++                return inRussian ? "Отключить действия смахивания" : "Disable Chat Swipe Actions"
++            case .roundedSquareAvatars:
++                return inRussian ? "Квадратные аватары с округлением" : "Rounded-Square Avatars"
++            case .compactChatList:
++                return inRussian ? "Компактный список чатов" : "Compact Chat List"
++            case .chatListCards:
++                return inRussian ? "Карточки в списке чатов" : "Chat List Cards"
 +            }
 +        }
 +
@@ -26106,6 +28298,8 @@ index 00000000..2479357f
 +                ProfileLastSeenSettings.setShowsSeconds(value)
 +            case .lightMessageOutline:
 +                FrostedTextBubbleSettings.setLightOutline(value)
++            case .inlineButtonGlass:
++                FrostedTextBubbleSettings.setInlineButtonGlass(value)
 +            case .dimmerGlass:
 +                GlassAppearanceSettings.setDimmerGlass(value)
 +            case .keepGlassWhenHot:
@@ -26114,39 +28308,160 @@ index 00000000..2479357f
 +                TabBarContactsVisibilitySettings.setHidden(value)
 +            case .centeredChatHeader:
 +                CenteredChatHeaderSettings.setEnabled(value)
++            case .hideChatSwipeDelete:
++                ChatListSwipeSettings.set(.hideDeleteAction, value: value)
++            case .onlySelectedTabTitle:
++                TabBarGeometrySettings.setShowsOnlySelectedTitle(value)
++            case .emphasizedSelectedTab:
++                TabBarGeometrySettings.setEmphasizesSelectedTab(value)
++            case .rememberLastFolder:
++                ChatListFolderMemory.setEnabled(value)
++            case .compactFolderTitles:
++                ChatListFolderTitleSettings.set(.compactNames, value: value)
++            case .fullAllChatsTitle:
++                ChatListFolderTitleSettings.set(.fullAllChatsName, value: value)
++            case .hideAllChatsTab:
++                ChatListFolderTitleSettings.set(.hideAllChatsTab, value: value)
++            case .bottomFolderBar:
++                ChatListFolderTitleSettings.set(.placeFoldersAtBottom, value: value)
++            case .hideChatListTitle:
++                ChatListTitleSettings.setHidden(value)
++            case .hideChatListStoryDrawer:
++                ChatListStoryDrawerSettings.setHidden(value)
++            case .chatListBackdrop:
++                ChatListBackdropSettings.setEnabled(value)
++            case .disableChatSwipes:
++                ChatListSwipeSettings.set(.disableActions, value: value)
++            case .roundedSquareAvatars:
++                ChatListAvatarShapeSettings.setEnabled(value)
++            case .compactChatList:
++                ChatListDensitySettings.setEnabled(value)
++            case .chatListCards:
++                ChatListCardSettings.setEnabled(value)
 +            }
 +        }
 +    }
 +
 +    enum Content: Equatable {
++        case search(query: String)
++        case sectionLink(LendicGramSettingsSection)
++        case sectionHeader(LendicGramSettingsSection)
++        case noResults
 +        case toggle(Option, Bool)
 +        case surface(FrostedTextBubbleMode, inRussian: Bool)
++        case tabSize(TabBarSizeChoice, isWidth: Bool, inRussian: Bool)
++        case tabMaterial(TabBarMaterial, inRussian: Bool)
++        case backdropColor(ChatListBackdropSettings.ColorSlot, hex: String)
++        case resetBackdropColors
++
++        var catalogSection: LendicGramSettingsSection? {
++            switch self {
++            case .search, .sectionLink, .noResults:
++                return nil
++            case let .sectionHeader(section):
++                return section
++            case let .toggle(option, _):
++                return option.catalogSection
++            case .surface:
++                return .glass
++            case .tabSize, .tabMaterial:
++                return .tabs
++            case .backdropColor, .resetBackdropColors:
++                return .chatList
++            }
++        }
++
++        var rowId: Int32 {
++            switch self {
++            case .search, .sectionHeader, .noResults: return 0
++            case let .sectionLink(section): return section.rawValue
++            case let .toggle(option, _): return option.rawValue + 1
++            case .surface: return 100
++            case let .tabSize(_, isWidth, _): return isWidth ? 101 : 102
++            case .tabMaterial: return 103
++            case let .backdropColor(slot, _):
++                switch slot {
++                case .base: return 104
++                case .left: return 105
++                case .right: return 106
++                }
++            case .resetBackdropColors: return 107
++            }
++        }
++
++        var listSection: ItemListSectionId {
++            if let catalogSection = self.catalogSection {
++                return catalogSection.rawValue + 2
++            }
++            if case .search = self {
++                return 0
++            }
++            return 1
++        }
 +    }
 +
 +    let content: Content
 +    let title: String
 +
-+    var stableId: Int32 {
-+        switch self.content {
-+        case let .toggle(option, _): return option.rawValue
-+        case .surface: return 1000
-+        }
-+    }
-+    var section: ItemListSectionId { return 0 }
++    var stableId: Int32 { return self.section * 1000 + self.content.rowId }
++    var section: ItemListSectionId { return self.content.listSection }
 +
 +    static func < (lhs: Self, rhs: Self) -> Bool {
 +        return lhs.stableId < rhs.stableId
 +    }
 +
 +    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
++        let arguments = arguments as! LendicGramSettingsArguments
 +        switch self.content {
++        case let .search(query):
++            return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(), text: query, placeholder: self.title, type: .regular(capitalization: false, autocorrection: false), returnKeyType: .search, clearType: .always, sectionId: self.section, textUpdated: arguments.updateQuery, action: {})
++        case let .sectionLink(section):
++            let size = UIImage.SymbolConfiguration(pointSize: 17.0, weight: .medium)
++            let icon = UIImage(systemName: section.symbol, withConfiguration: size)?.withTintColor(presentationData.theme.list.itemAccentColor, renderingMode: .alwaysOriginal)
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, icon: icon, title: self.title, label: "", sectionId: self.section, style: .blocks, action: {
++                arguments.openSection(section)
++            })
++        case .sectionHeader:
++            return ItemListSectionHeaderItem(presentationData: presentationData, text: self.title, sectionId: self.section)
++        case .noResults:
++            return ItemListTextItem(presentationData: presentationData, text: .plain(self.title), sectionId: self.section)
 +        case let .toggle(option, value):
 +            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.title, value: value, maximumNumberOfLines: 2, sectionId: self.section, style: .blocks, updated: option.update)
 +        case let .surface(mode, inRussian):
 +            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.title, label: messageSurfaceTitle(mode, inRussian: inRussian), sectionId: self.section, style: .blocks, action: {
-+                (arguments as? (String) -> Void)?(self.title)
++                arguments.chooseOption(self.title, self.content)
 +            })
++        case let .tabSize(size, _, inRussian):
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.title, label: tabSizeTitle(size, inRussian: inRussian), sectionId: self.section, style: .blocks, action: {
++                arguments.chooseOption(self.title, self.content)
++            })
++        case let .tabMaterial(material, inRussian):
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.title, label: tabMaterialTitle(material, inRussian: inRussian), sectionId: self.section, style: .blocks, action: {
++                arguments.chooseOption(self.title, self.content)
++            })
++        case let .backdropColor(_, hex):
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.title, label: hex, sectionId: self.section, style: .blocks, action: {
++                arguments.chooseOption(self.title, self.content)
++            })
++        case .resetBackdropColors:
++            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: self.title, kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: ChatListBackdropSettings.resetColors)
 +        }
++    }
++}
++
++private func tabSizeTitle(_ size: TabBarSizeChoice, inRussian: Bool) -> String {
++    switch size {
++    case .compact: return inRussian ? "Компактная" : "Compact"
++    case .standard: return inRussian ? "Стандартная" : "Standard"
++    case .large: return inRussian ? "Большая" : "Large"
++    }
++}
++
++private func tabMaterialTitle(_ material: TabBarMaterial, inRussian: Bool) -> String {
++    switch material {
++    case .systemGlass: return inRussian ? "Системное стекло" : "System Glass"
++    case .frosted: return inRussian ? "Матовое стекло" : "Frosted Glass"
++    case .matte: return inRussian ? "Непрозрачный фон" : "Opaque Background"
 +    }
 +}
 +
@@ -26158,17 +28473,68 @@ index 00000000..2479357f
 +    }
 +}
 +
++private final class BackdropColorPickerDelegate: NSObject, UIColorPickerViewControllerDelegate {
++    private let slot: ChatListBackdropSettings.ColorSlot
++
++    init(slot: ChatListBackdropSettings.ColorSlot) {
++        self.slot = slot
++    }
++
++    func colorPickerViewController(_ viewController: UIColorPickerViewController, didSelect color: UIColor, continuously: Bool) {
++        if !continuously {
++            ChatListBackdropSettings.setColor(color, for: self.slot)
++        }
++    }
++}
++
++private func backdropColorTitle(_ slot: ChatListBackdropSettings.ColorSlot, inRussian: Bool) -> String {
++    switch slot {
++    case .base: return inRussian ? "Основной цвет" : "Base Color"
++    case .left: return inRussian ? "Оттенок слева" : "Left Accent"
++    case .right: return inRussian ? "Оттенок справа" : "Right Accent"
++    }
++}
++
 +public func lendicGramSettingsController(context: AccountContext) -> ViewController {
-+    let chooseMessageSurface: (String) -> Void = { title in
++    return lendicGramSettingsController(context: context, section: nil)
++}
++
++private func lendicGramSettingsController(context: AccountContext, section: LendicGramSettingsSection?) -> ViewController {
++    let query = ValuePromise("", ignoreRepeated: true)
++    var openSection: ((LendicGramSettingsSection) -> Void)?
++    var presentBackdropColor: ((ChatListBackdropSettings.ColorSlot, String) -> Void)?
++    let chooseOption: (String, LendicGramSettingsEntry.Content) -> Void = { title, content in
 +        let presentation = context.sharedContext.currentPresentationData.with { $0 }
 +        let inRussian = presentation.strings.baseLanguageCode == "ru"
 +        let sheet = ActionSheetController(presentationData: presentation)
 +        var choices: [ActionSheetItem] = [ActionSheetTextItem(title: title)]
-+        for mode in FrostedTextBubbleMode.allCases {
-+            choices.append(ActionSheetButtonItem(title: messageSurfaceTitle(mode, inRussian: inRussian), action: { [weak sheet] in
-+                FrostedTextBubbleSettings.setMode(mode)
-+                sheet?.dismissAnimated()
-+            }))
++        switch content {
++        case .search, .sectionLink, .sectionHeader, .noResults, .toggle, .resetBackdropColors:
++            return
++        case let .backdropColor(slot, _):
++            presentBackdropColor?(slot, title)
++            return
++        case .surface:
++            for mode in FrostedTextBubbleMode.allCases {
++                choices.append(ActionSheetButtonItem(title: messageSurfaceTitle(mode, inRussian: inRussian), action: { [weak sheet] in
++                    FrostedTextBubbleSettings.setMode(mode)
++                    sheet?.dismissAnimated()
++                }))
++            }
++        case let .tabSize(_, isWidth, _):
++            for size in TabBarSizeChoice.allCases {
++                choices.append(ActionSheetButtonItem(title: tabSizeTitle(size, inRussian: inRussian), action: { [weak sheet] in
++                    TabBarGeometrySettings.setSize(size, isWidth: isWidth)
++                    sheet?.dismissAnimated()
++                }))
++            }
++        case .tabMaterial:
++            for material in TabBarMaterial.allCases {
++                choices.append(ActionSheetButtonItem(title: tabMaterialTitle(material, inRussian: inRussian), action: { [weak sheet] in
++                    TabBarGeometrySettings.setMaterial(material)
++                    sheet?.dismissAnimated()
++                }))
++            }
 +        }
 +        sheet.setItemGroups([
 +            ActionSheetItemGroup(items: choices),
@@ -26176,7 +28542,11 @@ index 00000000..2479357f
 +        ])
 +        context.sharedContext.mainWindow?.present(sheet, on: .root)
 +    }
-+    let glassSettings = combineLatest(FrostedTextBubbleSettings.signal, FrostedTextBubbleSettings.lightOutlinePreference, GlassAppearanceSettings.dimmerGlassSignal, FrostedTextBubbleSettings.keepsGlassWhenHotSignal)
++    let arguments = LendicGramSettingsArguments(updateQuery: { query.set($0) }, openSection: { openSection?($0) }, chooseOption: chooseOption)
++    let glassSettings = combineLatest(FrostedTextBubbleSettings.signal, FrostedTextBubbleSettings.lightOutlinePreference, GlassAppearanceSettings.dimmerGlassSignal, FrostedTextBubbleSettings.keepsGlassWhenHotSignal, FrostedTextBubbleSettings.inlineButtonGlassPreference)
++    let chatListSettings = combineLatest(ChatListCardSettings.signal, ChatListDensitySettings.signal, ChatListAvatarShapeSettings.signal, ChatListSwipeSettings.signal)
++    let folderSettings = combineLatest(ChatListFolderMemory.signal, ChatListFolderTitleSettings.signal)
++    let chatListHeaderSettings = combineLatest(ChatListTitleSettings.signal, ChatListStoryDrawerSettings.signal)
 +    let state = combineLatest(
 +        context.sharedContext.presentationData,
 +        MessageTimestampSettings.signal,
@@ -26188,9 +28558,17 @@ index 00000000..2479357f
 +        ProfileLastSeenSettings.signal,
 +        glassSettings,
 +        TabBarContactsVisibilitySettings.signal,
-+        CenteredChatHeaderSettings.signal
++        CenteredChatHeaderSettings.signal,
++        chatListSettings,
++        combineLatest(TabBarGeometrySettings.showsOnlySelectedTitle, TabBarGeometrySettings.emphasizesSelectedTab),
++        TabBarGeometrySettings.sizing,
++        TabBarGeometrySettings.material,
++        folderSettings,
++        chatListHeaderSettings,
++        ChatListBackdropSettings.signal,
++        query.get()
 +    )
-+    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, showsExactLastSeen, glassSettings, hidesContactsTab, centeredChatHeader -> (ItemListControllerState, (ItemListNodeState, Any)) in
++    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, showsExactLastSeen, glassSettings, hidesContactsTab, centeredChatHeader, chatListSettings, tabBarTitleSettings, tabBarSizing, tabBarMaterial, folderSettings, chatListHeaderSettings, chatListBackdrop, searchText -> (ItemListControllerState, (ItemListNodeState, Any)) in
 +        let inRussian = presentation.strings.baseLanguageCode == "ru"
 +        let presentationData = ItemListPresentationData(presentation)
 +        let options: [(LendicGramSettingsEntry.Option, Bool)] = [
@@ -26204,18 +28582,866 @@ index 00000000..2479357f
 +            (.lightMessageOutline, glassSettings.1),
 +            (.dimmerGlass, glassSettings.2),
 +            (.keepGlassWhenHot, glassSettings.3),
++            (.inlineButtonGlass, glassSettings.4),
 +            (.hideContactsTab, hidesContactsTab),
-+            (.centeredChatHeader, centeredChatHeader)
++            (.centeredChatHeader, centeredChatHeader),
++            (.chatListCards, chatListSettings.0),
++            (.compactChatList, chatListSettings.1),
++            (.roundedSquareAvatars, chatListSettings.2),
++            (.disableChatSwipes, chatListSettings.3.disablesActions),
++            (.hideChatSwipeDelete, chatListSettings.3.hidesDeleteAction),
++            (.onlySelectedTabTitle, tabBarTitleSettings.0),
++            (.emphasizedSelectedTab, tabBarTitleSettings.1),
++            (.rememberLastFolder, folderSettings.0),
++            (.compactFolderTitles, folderSettings.1.usesCompactNames),
++            (.fullAllChatsTitle, folderSettings.1.usesFullAllChatsName),
++            (.hideAllChatsTab, folderSettings.1.hidesAllChatsTab),
++            (.bottomFolderBar, folderSettings.1.placesFoldersAtBottom),
++            (.hideChatListTitle, chatListHeaderSettings.0),
++            (.hideChatListStoryDrawer, chatListHeaderSettings.1),
++            (.chatListBackdrop, chatListBackdrop.isEnabled)
 +        ]
 +        var entries = options.map { option, value in
 +            return LendicGramSettingsEntry(content: .toggle(option, value), title: option.title(inRussian: inRussian))
 +        }
 +        entries.append(LendicGramSettingsEntry(content: .surface(glassSettings.0, inRussian: inRussian), title: inRussian ? "Фон сообщений" : "Message Background"))
-+        let controllerState = ItemListControllerState(presentationData: presentationData, title: .text("LendicGram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentation.strings.Common_Back))
++        entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.width, isWidth: true, inRussian: inRussian), title: inRussian ? "Ширина нижней панели" : "Bottom Bar Width"))
++        entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.height, isWidth: false, inRussian: inRussian), title: inRussian ? "Высота нижней панели" : "Bottom Bar Height"))
++        entries.append(LendicGramSettingsEntry(content: .tabMaterial(tabBarMaterial, inRussian: inRussian), title: inRussian ? "Фон нижней панели" : "Bottom Bar Background"))
++        for slot in ChatListBackdropSettings.ColorSlot.allCases {
++            entries.append(LendicGramSettingsEntry(content: .backdropColor(slot, hex: chatListBackdrop.hex(slot)), title: backdropColorTitle(slot, inRussian: inRussian)))
++        }
++        entries.append(LendicGramSettingsEntry(content: .resetBackdropColors, title: inRussian ? "Сбросить цвета фона" : "Reset Background Colors"))
++
++        let search = LendicGramSettingsSearch(query: searchText)
++        let availableRows = entries
++        entries = []
++        if section == nil {
++            entries.append(LendicGramSettingsEntry(content: .search(query: searchText), title: presentation.strings.Common_Search))
++        }
++        if let section {
++            entries.append(contentsOf: availableRows.filter { $0.content.catalogSection == section })
++        } else if search.isEmpty {
++            for group in LendicGramSettingsSection.allCases {
++                entries.append(LendicGramSettingsEntry(content: .sectionLink(group), title: group.title(inRussian: inRussian)))
++            }
++        } else {
++            for group in LendicGramSettingsSection.allCases {
++                let title = group.title(inRussian: inRussian)
++                let matchingRows = availableRows.filter {
++                    $0.content.catalogSection == group && search.matches(sectionTitle: title, rowTitle: $0.title)
++                }
++                if !matchingRows.isEmpty {
++                    entries.append(LendicGramSettingsEntry(content: .sectionHeader(group), title: title))
++                    entries.append(contentsOf: matchingRows)
++                }
++            }
++            if entries.count == 1 {
++                entries.append(LendicGramSettingsEntry(content: .noResults, title: inRussian ? "Ничего не найдено" : "No results"))
++            }
++        }
++        entries.sort()
++        let controllerState = ItemListControllerState(presentationData: presentationData, title: .text(section?.title(inRussian: inRussian) ?? "LendicGram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentation.strings.Common_Back))
 +        let listState = ItemListNodeState(presentationData: presentationData, entries: entries, style: .blocks, animateChanges: false)
-+        return (controllerState, (listState, chooseMessageSurface))
++        return (controllerState, (listState, arguments))
 +    }
-+    return ItemListController(context: context, state: state)
++    let controller = ItemListController(context: context, state: state)
++    openSection = { [weak controller] section in
++        controller?.push(lendicGramSettingsController(context: context, section: section))
++    }
++    var colorPickerDelegate: BackdropColorPickerDelegate?
++    presentBackdropColor = { [weak controller] slot, title in
++        let picker = UIColorPickerViewController()
++        picker.title = title
++        picker.selectedColor = ChatListBackdropSettings.current.color(slot)
++        picker.supportsAlpha = false
++        colorPickerDelegate = BackdropColorPickerDelegate(slot: slot)
++        picker.delegate = colorPickerDelegate
++        controller?.present(picker, animated: true)
++    }
++    return controller
++}
+diff --git a/submodules/TelegramUI/Components/Stories/StoryPeerListComponent/Sources/StoryPeerListComponent.swift b/submodules/TelegramUI/Components/Stories/StoryPeerListComponent/Sources/StoryPeerListComponent.swift
+index 5a341da7..9dd8d80a 100644
+--- a/submodules/TelegramUI/Components/Stories/StoryPeerListComponent/Sources/StoryPeerListComponent.swift
++++ b/submodules/TelegramUI/Components/Stories/StoryPeerListComponent/Sources/StoryPeerListComponent.swift
+@@ -46,6 +46,7 @@ public final class StoryPeerListComponent: Component {
+     public let leftInset: CGFloat
+     public let rightInset: CGFloat
+     public let title: String
++    public let titleIsHidden: Bool
+     public let titleHasLock: Bool
+     public let titleHasActivity: Bool
+     public let titlePeerStatus: PeerStatus?
+@@ -70,6 +71,7 @@ public final class StoryPeerListComponent: Component {
+         leftInset: CGFloat,
+         rightInset: CGFloat,
+         title: String,
++        titleIsHidden: Bool = false,
+         titleHasLock: Bool,
+         titleHasActivity: Bool,
+         titlePeerStatus: PeerStatus?,
+@@ -93,6 +95,7 @@ public final class StoryPeerListComponent: Component {
+         self.leftInset = leftInset
+         self.rightInset = rightInset
+         self.title = title
++        self.titleIsHidden = titleIsHidden
+         self.titleHasLock = titleHasLock
+         self.titleHasActivity = titleHasActivity
+         self.titlePeerStatus = titlePeerStatus
+@@ -126,7 +129,7 @@ public final class StoryPeerListComponent: Component {
+         if lhs.rightInset != rhs.rightInset {
+             return false
+         }
+-        if lhs.title != rhs.title {
++        if lhs.title != rhs.title || lhs.titleIsHidden != rhs.titleIsHidden {
+             return false
+         }
+         if lhs.titleHasLock != rhs.titleHasLock {
+@@ -1756,7 +1759,7 @@ public final class StoryPeerListComponent: Component {
+                     duration = 0.25
+                 }
+                 
+-                if useAnimation, let previousComponent = self.component, component.title != previousComponent.title, self.titleView.image != nil {
++                if useAnimation, !component.titleIsHidden, let previousComponent = self.component, !previousComponent.titleIsHidden, component.title != previousComponent.title, self.titleView.image != nil {
+                     var fromFraction: CGFloat = 1.0
+                     if let titleViewAnimation = self.titleViewAnimation {
+                         fromFraction = titleViewAnimation.interpolatedFraction(
+@@ -1833,6 +1836,15 @@ public final class StoryPeerListComponent: Component {
+             self.component = component
+             self.state = state
+             
++            self.titleView.isHidden = component.titleIsHidden
++            if component.titleIsHidden {
++                for disappearingTitle in self.disappearingTitleViews {
++                    disappearingTitle.imageView.removeFromSuperview()
++                }
++                self.disappearingTitleViews.removeAll()
++                self.titleViewAnimation = nil
++            }
++
+             let updatedTitleState = TitleState(text: component.title, color: component.theme.rootController.navigationBar.primaryTextColor)
+             if self.titleState != updatedTitleState {
+                 self.titleState = updatedTitleState
+diff --git a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift
+index 82ac96d6..cdcab392 100644
+--- a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift
++++ b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarComponent.swift
+@@ -52,12 +52,14 @@ public final class NavigationSearchView: UIView {
+         let theme: PresentationTheme
+         let strings: PresentationStrings
+         let isActive: Bool
++        let material: TabBarMaterialPalette?
+ 
+-        init(size: CGSize, theme: PresentationTheme, strings: PresentationStrings, isActive: Bool) {
++        init(size: CGSize, theme: PresentationTheme, strings: PresentationStrings, isActive: Bool, material: TabBarMaterialPalette?) {
+             self.size = size
+             self.theme = theme
+             self.strings = strings
+             self.isActive = isActive
++            self.material = material
+         }
+ 
+         static func ==(lhs: Params, rhs: Params) -> Bool {
+@@ -70,13 +72,14 @@ public final class NavigationSearchView: UIView {
+             if lhs.strings !== rhs.strings {
+                 return false
+             }
+-            if lhs.isActive != rhs.isActive {
++            if lhs.isActive != rhs.isActive || lhs.material != rhs.material {
+                 return false
+             }
+             return true
+         }
+     }
+ 
++    private let alternativeSurface = TabBarMaterialSurfaceView(frame: .zero)
+     private let action: () -> Void
+     private let closeAction: () -> Void
+ 
+@@ -100,6 +103,8 @@ public final class NavigationSearchView: UIView {
+ 
+         self.addSubview(self.backgroundView)
+         self.backgroundView.contentView.addSubview(self.iconView)
++        self.addSubview(self.alternativeSurface)
++        self.alternativeSurface.isHidden = true
+ 
+         self.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.onTapGesture(_:))))
+     }
+@@ -120,8 +125,9 @@ public final class NavigationSearchView: UIView {
+         fatalError("init(coder:) has not been implemented")
+     }
+ 
+-    public func update(size: CGSize, theme: PresentationTheme, strings: PresentationStrings, isActive: Bool, transition: ComponentTransition) { 
+-        let params = Params(size: size, theme: theme, strings: strings, isActive: isActive)
++    public func update(size: CGSize, theme: PresentationTheme, strings: PresentationStrings, isActive: Bool, material: TabBarMaterial = .systemGlass, transition: ComponentTransition) {
++        let palette = TabBarMaterialPalette.resolve(material: material, isDark: theme.overallDarkAppearance, isSearchActive: isActive, reducesTransparency: UIAccessibility.isReduceTransparencyEnabled)
++        let params = Params(size: size, theme: theme, strings: strings, isActive: isActive, material: palette)
+         if self.params == params {
+             return
+         }
+@@ -181,6 +187,13 @@ public final class NavigationSearchView: UIView {
+         let previousBackgroundFrame = self.backgroundView.frame
+         
+         transition.setFrame(view: self.backgroundView, frame: CGRect(origin: CGPoint(), size: backgroundSize))
++        self.backgroundView.isHidden = params.material != nil
++        transition.setFrame(view: self.alternativeSurface, frame: CGRect(origin: .zero, size: backgroundSize))
++        self.alternativeSurface.update(palette: params.material, selectionFrame: nil, transition: transition)
++        let iconHost = params.material == nil ? self.backgroundView.contentView : self
++        if self.iconView.superview !== iconHost {
++            iconHost.addSubview(self.iconView)
++        }
+         let alphaTransition: ComponentTransition = transition.animation.isImmediate ? .immediate : .easeInOut(duration: 0.25)
+ 
+         self.backgroundView.update(size: backgroundSize, cornerRadius: backgroundSize.height * 0.5, isDark: params.theme.overallDarkAppearance, tintColor: .init(kind: .untinted), isInteractive: true, transition: transition)
+@@ -188,7 +201,7 @@ public final class NavigationSearchView: UIView {
+         if self.iconView.image == nil {
+             self.iconView.image = UIImage(bundleImageName: "Navigation/Search")?.withRenderingMode(.alwaysTemplate)
+         }
+-        transition.setTintColor(view: self.iconView, color: params.isActive ? params.theme.rootController.navigationSearchBar.inputIconColor : tabBarUnselectedItemColor(theme: params.theme))
++        transition.setTintColor(view: self.iconView, color: params.material?.foreground ?? (params.isActive ? params.theme.rootController.navigationSearchBar.inputIconColor : tabBarUnselectedItemColor(theme: params.theme)))
+         
+         if let image = self.iconView.image {
+             let imageSize: CGSize
+@@ -501,6 +514,10 @@ public final class TabBarComponent: Component {
+     /// A horizontal regular bar takes iOS 27's portrait tab bar layout (`tabBarSystemItemsLayout`); without it, its
+     /// items share the available width (`tabBarItemsLayout`), as where iOS would switch to its wide bar.
+     public let usesSystemLayout: Bool
++    public let showsOnlySelectedTitle: Bool
++    public let customSizing: TabBarSizing
++    public let emphasizesSelectedItem: Bool
++    public let material: TabBarMaterial
+ 
+     public init(
+         theme: PresentationTheme,
+@@ -513,7 +530,11 @@ public final class TabBarComponent: Component {
+         outerInsets: UIEdgeInsets,
+         axis: Axis,
+         isCompact: Bool,
+-        usesSystemLayout: Bool = true
++        usesSystemLayout: Bool = true,
++        showsOnlySelectedTitle: Bool = false,
++        customSizing: TabBarSizing = .standard,
++        emphasizesSelectedItem: Bool = false,
++        material: TabBarMaterial = .systemGlass
+     ) {
+         self.theme = theme
+         self.tintSelectedItem = tintSelectedItem
+@@ -526,6 +547,10 @@ public final class TabBarComponent: Component {
+         self.axis = axis
+         self.isCompact = isCompact
+         self.usesSystemLayout = usesSystemLayout
++        self.showsOnlySelectedTitle = showsOnlySelectedTitle
++        self.customSizing = customSizing
++        self.emphasizesSelectedItem = emphasizesSelectedItem
++        self.material = material
+     }
+     
+     public static func ==(lhs: TabBarComponent, rhs: TabBarComponent) -> Bool {
+@@ -559,7 +584,7 @@ public final class TabBarComponent: Component {
+         if lhs.isCompact != rhs.isCompact {
+             return false
+         }
+-        if lhs.usesSystemLayout != rhs.usesSystemLayout {
++        if lhs.usesSystemLayout != rhs.usesSystemLayout || lhs.showsOnlySelectedTitle != rhs.showsOnlySelectedTitle || lhs.customSizing != rhs.customSizing || lhs.emphasizesSelectedItem != rhs.emphasizesSelectedItem || lhs.material != rhs.material {
+             return false
+         }
+         return true
+@@ -578,6 +603,8 @@ public final class TabBarComponent: Component {
+     public final class View: UIView, UIGestureRecognizerDelegate {
+         private let backgroundContainer: GlassBackgroundContainerView
+         private let liquidLensView: LiquidLensView
++        private let alternativeSurface = TabBarMaterialSurfaceView(frame: .zero)
++        private var transparencyObserver: NSObjectProtocol?
+         private let contextGestureContainerView: ContextControllerSourceView
+         
+         private var measureItemViews: [AnyHashable: ComponentView<Empty>] = [:]
+@@ -625,6 +652,11 @@ public final class TabBarComponent: Component {
+             self.backgroundContainer.contentView.addSubview(self.contextGestureContainerView)
+             
+             self.contextGestureContainerView.addSubview(self.liquidLensView)
++            self.contextGestureContainerView.addSubview(self.alternativeSurface)
++            self.alternativeSurface.isHidden = true
++            self.transparencyObserver = NotificationCenter.default.addObserver(forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
++                self?.state?.updated(transition: .immediate, isLocal: true)
++            }
+             let tabSelectionRecognizer = TabSelectionRecognizer(target: self, action: #selector(self.onTabSelectionGesture(_:)))
+             self.tabSelectionRecognizer = tabSelectionRecognizer
+             self.contextGestureContainerView.addGestureRecognizer(tabSelectionRecognizer)
+@@ -694,6 +726,9 @@ public final class TabBarComponent: Component {
+         }
+         
+         deinit {
++            if let transparencyObserver = self.transparencyObserver {
++                NotificationCenter.default.removeObserver(transparencyObserver)
++            }
+             self.pendingDoubleTapItem?.timer.invalidate()
+         }
+         
+@@ -894,18 +929,36 @@ public final class TabBarComponent: Component {
+             }
+             // Search is laid out on the horizontal axis only.
+             let search = component.axis == .horizontal ? component.search : nil
++            let palette = TabBarMaterialPalette.resolve(material: component.material, isDark: component.theme.overallDarkAppearance, isSearchActive: search?.isActive == true, reducesTransparency: UIAccessibility.isReduceTransparencyEnabled)
++            let itemHost = palette == nil ? self.liquidLensView.contentView : self.contextGestureContainerView
++            let gestureHost = palette == nil ? self.backgroundContainer.contentView : self
++            if self.contextGestureContainerView.superview !== gestureHost {
++                gestureHost.addSubview(self.contextGestureContainerView)
++            }
++            self.liquidLensView.isHidden = palette != nil
+             let alphaTransition: ComponentTransition = transition.animation.isImmediate ? .immediate : .easeInOut(duration: 0.25)
+             let _ = alphaTransition
+ 
+             self.overrideSelectedItemId = tabBarRetainedOverrideSelectedId(override: self.overrideSelectedItemId, previousSelectedId: previousComponent?.selectedId, selectedId: component.selectedId, ids: component.items.map { $0.id })
++            let selectedId = self.overrideSelectedItemId ?? component.selectedId
++            let showsOnlySelectedTitle = shouldShowOnlySelectedTabTitle(
++                enabled: component.showsOnlySelectedTitle && component.axis == .horizontal,
++                hasMultipleTabs: component.items.count > 1,
++                hasSelection: component.items.contains(where: { $0.id == selectedId }),
++                isSearchActive: component.search?.isActive == true,
++                usesAccessibilityText: self.traitCollection.preferredContentSizeCategory.isAccessibilityCategory
++            )
+             self.component = component
+             self.state = state
+             
+             self.overrideUserInterfaceStyle = component.theme.overallDarkAppearance ? .dark : .light
+ 
+             // The search button is as tall as the bar.
++            let customLayout = component.customSizing.layout(availableWidth: availableSize.width, itemCount: component.items.count, hasSearch: search != nil)
+             let barHeight: CGFloat
+-            if isSystemLayout {
++            if let customLayout {
++                barHeight = customLayout.size.height
++            } else if isSystemLayout {
+                 barHeight = tabBarSystemBarThickness
+             } else if component.isCompact {
+                 barHeight = tabBarCompactBarThickness
+@@ -951,7 +1004,35 @@ public final class TabBarComponent: Component {
+                 availableLength -= barHeight + 8.0
+             }
+             let itemsLayout: TabBarItemsLayout
+-            if isSystemLayout {
++            var inlineTitleIndex: Int?
++            var emphasizedWidths: [CGFloat]?
++            if component.emphasizesSelectedItem, component.axis == .horizontal, !component.isCompact,
++               search?.isActive != true, !self.traitCollection.preferredContentSizeCategory.isAccessibilityCategory,
++               let selectedIndex = component.items.firstIndex(where: { $0.id == selectedId }) {
++                let width = (customLayout?.size.width ?? availableLength) - 2.0 * innerInset
++                if showsOnlySelectedTitle {
++                    let title = component.items[selectedIndex].displayTitle
++                    let titleWidth = (title as NSString).size(withAttributes: [.font: Font.semibold(15.0)]).width
++                    if let inlineWidths = InlineTabTitleLayout.widths(availableWidth: width, selectedIndex: selectedIndex, count: component.items.count, titleWidth: titleWidth) {
++                        emphasizedWidths = inlineWidths
++                        inlineTitleIndex = selectedIndex
++                    }
++                }
++                if emphasizedWidths == nil {
++                    emphasizedWidths = emphasizedTabWidths(availableWidth: width, naturalWidths: titleWidths, selectedIndex: selectedIndex)
++                }
++            }
++            if let emphasizedWidths {
++                var x = innerInset
++                let frames = emphasizedWidths.map { width -> CGRect in
++                    let frame = CGRect(x: x, y: innerInset, width: width, height: barHeight - 2.0 * innerInset)
++                    x += width
++                    return frame
++                }
++                itemsLayout = TabBarItemsLayout(size: CGSize(width: x + innerInset, height: barHeight), itemFrames: frames)
++            } else if let customLayout {
++                itemsLayout = customLayout
++            } else if isSystemLayout {
+                 itemsLayout = tabBarSystemItemsLayout(fittedItemWidths: titleWidths, availableLength: availableLength, hasAccessory: search != nil)
+             } else {
+                 itemsLayout = tabBarItemsLayout(axis: component.axis, isCompact: component.isCompact, unboundItemWidths: titleWidths.map { $0 + 10.0 * 2.0 }, availableLength: availableLength)
+@@ -997,11 +1078,13 @@ public final class TabBarComponent: Component {
+                         item: item,
+                         theme: component.theme,
+                         isSearchActive: search?.isActive == true,
+-                        showsTitle: !component.isCompact,
++                        showsTitle: !component.isCompact && (!showsOnlySelectedTitle || isItemSelected),
++                        showsInlineTitle: inlineTitleIndex == index,
+                         isSelected: false,
+                         tintSelectedItem: component.tintSelectedItem,
+                         isSystemLayout: isSystemLayout,
+-                        isUnconstrained: false
++                        isUnconstrained: false,
++                        materialForeground: palette?.foreground
+                     )),
+                     environment: {},
+                     containerSize: itemSize
+@@ -1012,7 +1095,8 @@ public final class TabBarComponent: Component {
+                         item: item,
+                         theme: component.theme,
+                         isSearchActive: search?.isActive == true,
+-                        showsTitle: !component.isCompact,
++                        showsTitle: !component.isCompact && (!showsOnlySelectedTitle || isItemSelected),
++                        showsInlineTitle: inlineTitleIndex == index,
+                         isSelected: true,
+                         tintSelectedItem: component.tintSelectedItem,
+                         isSystemLayout: isSystemLayout,
+@@ -1029,11 +1113,12 @@ public final class TabBarComponent: Component {
+                 if let itemComponentView = itemView.view as? ItemComponent.View, let selectedItemComponentView = selectedItemView.view as? ItemComponent.View {
+                     let itemAlphaTransition: ComponentTransition = transition.animation.isImmediate ? .immediate : .easeInOut(duration: 0.25)
+ 
+-                    if itemComponentView.superview == nil {
++                    if itemComponentView.superview !== itemHost {
+                         itemComponentView.isUserInteractionEnabled = false
++                        itemHost.addSubview(itemComponentView)
++                    }
++                    if selectedItemComponentView.superview == nil {
+                         selectedItemComponentView.isUserInteractionEnabled = false
+-
+-                        self.liquidLensView.contentView.addSubview(itemComponentView)
+                         self.liquidLensView.selectedContentView.addSubview(selectedItemComponentView)
+                     }
+ 
+@@ -1107,6 +1192,10 @@ public final class TabBarComponent: Component {
+                 lensSelectionFrame = CGRect(x: 0.0, y: 0.0, width: 48.0, height: 48.0)
+             }
+             
++            transition.setFrame(view: self.alternativeSurface, frame: CGRect(origin: .zero, size: tabsSize))
++            let surfaceSelection = palette != nil && selectedId != nil ? lensSelectionFrame.insetBy(dx: innerInset, dy: innerInset) : nil
++            self.alternativeSurface.update(palette: palette, selectionFrame: surfaceSelection, transition: transition)
++
+             self.liquidLensView.update(size: lensSize, cornerRadius: component.axis == .vertical ? lensSize.width * 0.5 : nil, selectionOrigin: lensSelectionFrame.origin, selectionSize: lensSelectionFrame.size, inset: 4.0, isDark: component.theme.overallDarkAppearance, isLifted: self.selectionGestureState != nil && component.isLiftedStateEnabled, isCollapsed: isLensCollapsed, transition: transition)
+ 
+             var size = tabsSize
+@@ -1121,7 +1210,8 @@ public final class TabBarComponent: Component {
+                 } else {
+                     searchSize = CGSize(width: barHeight, height: barHeight)
+                     size.width += barHeight + 8.0
+-                    searchFrame = CGRect(origin: CGPoint(x: tabBarSearchButtonOrigin(tabsLength: tabsSize.width, availableLength: availableSize.width, buttonLength: searchSize.width, isCompact: component.isCompact && component.axis == .horizontal), y: 0.0), size: searchSize)
++                    let searchX = customLayout == nil && emphasizedWidths == nil ? tabBarSearchButtonOrigin(tabsLength: tabsSize.width, availableLength: availableSize.width, buttonLength: searchSize.width, isCompact: component.isCompact && component.axis == .horizontal) : tabsSize.width + 8.0
++                    searchFrame = CGRect(origin: CGPoint(x: searchX, y: 0.0), size: searchSize)
+                 }
+ 
+                 let searchView: NavigationSearchView
+@@ -1148,7 +1238,7 @@ public final class TabBarComponent: Component {
+                     self.backgroundContainer.contentView.addSubview(searchView)
+                     searchView.frame = CGRect(origin: CGPoint(x: availableSize.width + 50.0, y: 0.0), size: searchSize)
+                 }
+-                searchView.update(size: searchSize, theme: component.theme, strings: component.strings, isActive: search.isActive, transition: searchViewTransition)
++                searchView.update(size: searchSize, theme: component.theme, strings: component.strings, isActive: search.isActive, material: component.material, transition: searchViewTransition)
+                 transition.setFrame(view: searchView, frame: searchFrame)
+             } else {
+                 if let searchView = self.searchView {
+@@ -1178,11 +1268,23 @@ public final class TabBarComponent: Component {
+     }
+ }
+ 
++private extension TabBarComponent.Item {
++    var displayTitle: String {
++        switch self.content {
++        case let .tabBarItem(item):
++            return item.title ?? ""
++        case let .customItem(item):
++            return item.title
++        }
++    }
++}
++
+ private final class ItemComponent: Component {
+     let item: TabBarComponent.Item
+     let theme: PresentationTheme
+     let isSearchActive: Bool
+     let showsTitle: Bool
++    let showsInlineTitle: Bool
+     let isSelected: Bool
+     let tintSelectedItem: Bool
+     /// iOS 27's portrait item (`_UITabButton`, stacked): 54pt tall, the icon centered 20pt below its top and the
+@@ -1190,16 +1292,19 @@ private final class ItemComponent: Component {
+     let isSystemLayout: Bool
+     /// Measures the title alone: its width at the unselected font is the item's size.
+     let isUnconstrained: Bool
++    let materialForeground: UIColor?
+     
+-    init(item: TabBarComponent.Item, theme: PresentationTheme, isSearchActive: Bool, showsTitle: Bool, isSelected: Bool, tintSelectedItem: Bool, isSystemLayout: Bool, isUnconstrained: Bool) {
++    init(item: TabBarComponent.Item, theme: PresentationTheme, isSearchActive: Bool, showsTitle: Bool, showsInlineTitle: Bool = false, isSelected: Bool, tintSelectedItem: Bool, isSystemLayout: Bool, isUnconstrained: Bool, materialForeground: UIColor? = nil) {
+         self.item = item
+         self.theme = theme
+         self.isSearchActive = isSearchActive
+         self.showsTitle = showsTitle
++        self.showsInlineTitle = showsInlineTitle
+         self.isSelected = isSelected
+         self.tintSelectedItem = tintSelectedItem
+         self.isSystemLayout = isSystemLayout
+         self.isUnconstrained = isUnconstrained
++        self.materialForeground = materialForeground
+     }
+     
+     static func ==(lhs: ItemComponent, rhs: ItemComponent) -> Bool {
+@@ -1212,7 +1317,7 @@ private final class ItemComponent: Component {
+         if lhs.isSearchActive != rhs.isSearchActive {
+             return false
+         }
+-        if lhs.showsTitle != rhs.showsTitle {
++        if lhs.showsTitle != rhs.showsTitle || lhs.showsInlineTitle != rhs.showsInlineTitle {
+             return false
+         }
+         if lhs.isSelected != rhs.isSelected {
+@@ -1224,7 +1329,7 @@ private final class ItemComponent: Component {
+         if lhs.isSystemLayout != rhs.isSystemLayout {
+             return false
+         }
+-        if lhs.isUnconstrained != rhs.isUnconstrained {
++        if lhs.isUnconstrained != rhs.isUnconstrained || lhs.materialForeground != rhs.materialForeground {
+             return false
+         }
+         return true
+@@ -1336,17 +1441,33 @@ private final class ItemComponent: Component {
+             self.component = component
+             self.state = state
+ 
+-            let unselectedColor = tabBarUnselectedItemColor(theme: component.theme)
++            let unselectedColor = component.materialForeground ?? tabBarUnselectedItemColor(theme: component.theme)
+             let iconTintColor = (component.isSelected && component.tintSelectedItem && !component.isSearchActive) ? component.theme.rootController.tabBar.selectedTextColor : unselectedColor
+ 
+             let title: String
+             let badgeValue: String?
+ 
+             // Compact items have no title, so the icon is centered; the badge moves with it.
++            let isRightToLeft = self.effectiveUserInterfaceLayoutDirection == .rightToLeft
++            let inlineLayout: InlineTabTitleLayout?
++            if component.showsInlineTitle {
++                let titleWidth = (component.item.displayTitle as NSString).size(withAttributes: [.font: Font.semibold(15.0)]).width
++                inlineLayout = InlineTabTitleLayout(width: availableSize.width, height: availableSize.height, titleWidth: titleWidth, rightToLeft: isRightToLeft)
++            } else {
++                inlineLayout = nil
++            }
++            func iconX(width: CGFloat) -> CGFloat {
++                return floor((inlineLayout?.iconCenterX ?? availableSize.width * 0.5) - width * 0.5)
++            }
++
++            let usesShortTitleLayout = component.showsTitle && !component.isUnconstrained && availableSize.height <= 46.0
+             var badgeOffsetY: CGFloat = 0.0
+             func iconY(regular: CGFloat, height: CGFloat) -> CGFloat {
++                if inlineLayout != nil {
++                    return floor((availableSize.height - height) * 0.5)
++                }
+                 if component.showsTitle {
+-                    return regular
++                    return usesShortTitleLayout ? regular - 4.0 : regular
+                 }
+                 let y = floor((availableSize.height - height) * 0.5)
+                 badgeOffsetY = y - regular
+@@ -1401,7 +1522,7 @@ private final class ItemComponent: Component {
+                         environment: {},
+                         containerSize: CGSize(width: floor(48.0 * animationScale), height: floor(48.0 * animationScale))
+                     )
+-                    let iconFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - iconSize.width) * 0.5), y: iconY(regular: -4.0, height: iconSize.height)), size: iconSize).offsetBy(dx: tabBarItem.animationOffset.x, dy: tabBarItem.animationOffset.y)
++                    let iconFrame = CGRect(origin: CGPoint(x: iconX(width: iconSize.width), y: iconY(regular: -4.0, height: iconSize.height)), size: iconSize).offsetBy(dx: tabBarItem.animationOffset.x, dy: tabBarItem.animationOffset.y)
+                     iconMaxX = iconFrame.midX + animationIconHalfWidth
+                     if let animationIconView = animationIcon.view {
+                         if animationIconView.superview == nil {
+@@ -1440,7 +1561,7 @@ private final class ItemComponent: Component {
+                         environment: {},
+                         containerSize: CGSize(width: 100.0, height: 100.0)
+                     )
+-                    let iconFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - iconSize.width) * 0.5), y: imageIconY(regular: 3.0, height: iconSize.height)), size: iconSize)
++                    let iconFrame = CGRect(origin: CGPoint(x: iconX(width: iconSize.width), y: imageIconY(regular: 3.0, height: iconSize.height)), size: iconSize)
+                     iconMaxX = iconFrame.maxX
+                     if let imageIconView = imageIcon.view {
+                         if imageIconView.superview == nil {
+@@ -1489,7 +1610,7 @@ private final class ItemComponent: Component {
+                         environment: {},
+                         containerSize: CGSize(width: 48.0, height: 48.0)
+                     )
+-                    let iconFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - iconSize.width) * 0.5), y: iconY(regular: -4.0, height: iconSize.height)), size: iconSize).offsetBy(dx: offset.x, dy: offset.y)
++                    let iconFrame = CGRect(origin: CGPoint(x: iconX(width: iconSize.width), y: iconY(regular: -4.0, height: iconSize.height)), size: iconSize).offsetBy(dx: offset.x, dy: offset.y)
+                     iconMaxX = iconFrame.midX + animationIconHalfWidth
+                     if let animationIconView = animationIcon.view {
+                         if animationIconView.superview == nil {
+@@ -1526,7 +1647,7 @@ private final class ItemComponent: Component {
+                         environment: {},
+                         containerSize: CGSize(width: 100.0, height: 100.0)
+                     )
+-                    let iconFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - iconSize.width) * 0.5), y: imageIconY(regular: 8.0, height: iconSize.height)), size: iconSize)
++                    let iconFrame = CGRect(origin: CGPoint(x: iconX(width: iconSize.width), y: imageIconY(regular: 8.0, height: iconSize.height)), size: iconSize)
+                     iconMaxX = iconFrame.maxX
+                     if let imageIconView = imageIcon.view {
+                         if imageIconView.superview == nil {
+@@ -1542,18 +1663,24 @@ private final class ItemComponent: Component {
+             }
+ 
+             // `_UITabBarItemData`'s stacked title: 10pt medium, semibold when selected (its state 2).
+-            let titleFont = component.isSelected ? Font.semibold(10.0) : Font.medium(10.0)
++            let titleFont = inlineLayout != nil ? Font.semibold(15.0) : (component.isSelected ? Font.semibold(10.0) : Font.medium(10.0))
+             let titleSize = self.title.update(
+                 transition: .immediate,
+                 component: AnyComponent(MultilineTextComponent(
+                     text: .plain(NSAttributedString(string: title, font: titleFont, textColor: (component.isSelected && component.tintSelectedItem) ? component.theme.rootController.tabBar.selectedTextColor : unselectedColor))
+                 )),
+                 environment: {},
+-                containerSize: CGSize(width: availableSize.width, height: 100.0)
++                containerSize: CGSize(width: inlineLayout?.title.width ?? availableSize.width, height: 100.0)
+             )
+             // A system item's title starts 35pt below its top: 7pt above the bottom of a 54pt item, for a 12pt line.
+-            let titleBottomInset: CGFloat = component.isSystemLayout ? 7.0 : 8.0
+-            let titleFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - titleSize.width) * 0.5), y: availableSize.height - titleBottomInset - titleSize.height), size: titleSize)
++            let titleBottomInset: CGFloat = usesShortTitleLayout ? 4.0 : (component.isSystemLayout ? 7.0 : 8.0)
++            let titleFrame: CGRect
++            if let inlineLayout {
++                let x = isRightToLeft ? inlineLayout.title.maxX - titleSize.width : inlineLayout.title.minX
++                titleFrame = CGRect(origin: CGPoint(x: x, y: floor((availableSize.height - titleSize.height) * 0.5)), size: titleSize)
++            } else {
++                titleFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - titleSize.width) * 0.5), y: availableSize.height - titleBottomInset - titleSize.height), size: titleSize)
++            }
+             if let titleView = self.title.view {
+                 if titleView.superview == nil {
+                     self.contextContainerView.contentView.addSubview(titleView)
+@@ -1575,7 +1702,17 @@ private final class ItemComponent: Component {
+                 }
+                 let badgeSize = badge.update(text: badgeText, isDark: component.theme.overallDarkAppearance)
+                 // `_UIBarBadgeView` hangs 5pt into the icon's right edge, 2pt below the item's top.
+-                let badgeFrame = CGRect(origin: CGPoint(x: iconMaxX - 5.0, y: 2.0 + badgeOffsetY), size: badgeSize)
++                let badgeX: CGFloat
++                if let inlineLayout {
++                    if isRightToLeft {
++                        badgeX = min(availableSize.width - badgeSize.width, max(inlineLayout.title.maxX + 3.0, inlineLayout.iconCenterX - 20.0))
++                    } else {
++                        badgeX = max(0.0, min(inlineLayout.title.minX - badgeSize.width - 3.0, iconMaxX - 5.0))
++                    }
++                } else {
++                    badgeX = iconMaxX - 5.0
++                }
++                let badgeFrame = CGRect(origin: CGPoint(x: badgeX, y: 2.0 + badgeOffsetY), size: badgeSize)
+                 badgeTransition.setFrame(view: badge, frame: badgeFrame)
+                 alphaTransition.setAlpha(view: badge, alpha: component.isSearchActive ? 0.0 : 1.0)
+             } else if let badge = self.badge {
+diff --git a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarMaterial.swift b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarMaterial.swift
+new file mode 100644
+index 00000000..f8d8f43b
+--- /dev/null
++++ b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarMaterial.swift
+@@ -0,0 +1,95 @@
++import UIKit
++import ComponentFlow
++
++public enum TabBarMaterial: Int, CaseIterable {
++    case systemGlass
++    case frosted
++    case matte
++}
++
++struct TabBarMaterialPalette: Equatable {
++    let isDark: Bool
++    let usesBlur: Bool
++
++    static func resolve(material: TabBarMaterial, isDark: Bool, isSearchActive: Bool, reducesTransparency: Bool) -> TabBarMaterialPalette? {
++        guard material != .systemGlass, !isSearchActive else {
++            return nil
++        }
++        return TabBarMaterialPalette(isDark: isDark, usesBlur: material == .frosted && !reducesTransparency)
++    }
++
++    var background: UIColor {
++        return UIColor(white: self.isDark ? 0.12 : 0.97, alpha: self.usesBlur ? 0.86 : 1.0)
++    }
++
++    var selection: UIColor {
++        return UIColor(white: self.isDark ? 0.27 : 0.84, alpha: 1.0)
++    }
++
++    var foreground: UIColor {
++        return UIColor(white: self.isDark ? 0.97 : 0.12, alpha: 1.0)
++    }
++
++    var border: UIColor {
++        return UIColor(white: self.isDark ? 0.45 : 0.64, alpha: 1.0)
++    }
++
++    var selectionBorder: UIColor {
++        return UIColor(white: self.isDark ? 0.62 : 0.46, alpha: 1.0)
++    }
++}
++
++final class TabBarMaterialSurfaceView: UIView {
++    private let blurView = UIVisualEffectView()
++    private let tintView = UIView()
++    private let selectionView = UIView()
++    private var palette: TabBarMaterialPalette?
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.isUserInteractionEnabled = false
++        self.accessibilityElementsHidden = true
++        self.clipsToBounds = true
++        self.layer.cornerCurve = .continuous
++        self.selectionView.layer.cornerCurve = .continuous
++        self.addSubview(self.blurView)
++        self.addSubview(self.tintView)
++        self.addSubview(self.selectionView)
++    }
++
++    required init?(coder: NSCoder) {
++        return nil
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        self.blurView.frame = self.bounds
++        self.tintView.frame = self.bounds
++        self.layer.cornerRadius = min(self.bounds.width, self.bounds.height) * 0.5
++    }
++
++    func update(palette: TabBarMaterialPalette?, selectionFrame: CGRect?, transition: ComponentTransition) {
++        self.isHidden = palette == nil
++        if self.palette != palette {
++            self.palette = palette
++            if let palette, palette.usesBlur {
++                self.blurView.effect = UIBlurEffect(style: palette.isDark ? .systemThinMaterialDark : .systemThinMaterialLight)
++            } else {
++                self.blurView.effect = nil
++            }
++            self.tintView.backgroundColor = palette?.background
++            self.selectionView.backgroundColor = palette?.selection
++            self.layer.borderColor = palette?.border.cgColor
++            self.selectionView.layer.borderColor = palette?.selectionBorder.cgColor
++            self.layer.borderWidth = palette == nil ? 0.0 : 1.0 / max(1.0, self.traitCollection.displayScale)
++            self.selectionView.layer.borderWidth = self.layer.borderWidth
++        }
++        if let selectionFrame, !selectionFrame.isEmpty {
++            self.selectionView.isHidden = false
++            transition.setFrame(view: self.selectionView, frame: selectionFrame)
++            transition.setCornerRadius(layer: self.selectionView.layer, cornerRadius: min(selectionFrame.width, selectionFrame.height) * 0.5)
++        } else {
++            self.selectionView.isHidden = true
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarSizing.swift b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarSizing.swift
+new file mode 100644
+index 00000000..00f3307d
+--- /dev/null
++++ b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarSizing.swift
+@@ -0,0 +1,59 @@
++import Foundation
++import CoreGraphics
++import TabBarLayout
++
++public enum TabBarSizeChoice: Int, CaseIterable {
++    case compact = 1
++    case standard = 0
++    case large = 2
++}
++
++public struct TabBarSizing: Equatable {
++    public static let standard = TabBarSizing(width: .standard, height: .standard)
++
++    public let width: TabBarSizeChoice
++    public let height: TabBarSizeChoice
++
++    public init(width: TabBarSizeChoice, height: TabBarSizeChoice) {
++        self.width = width
++        self.height = height
++    }
++
++    public var isEnabled: Bool {
++        return self != .standard
++    }
++
++    func layout(availableWidth: CGFloat, itemCount: Int, hasSearch: Bool) -> TabBarItemsLayout? {
++        guard self.isEnabled, itemCount > 0 else {
++            return nil
++        }
++
++        let inset: CGFloat = 4.0
++        let barHeight: CGFloat
++        switch self.height {
++        case .compact: barHeight = 52.0
++        case .standard: barHeight = 54.0
++        case .large: barHeight = 64.0
++        }
++        let searchWidth: CGFloat = hasSearch ? barHeight + 8.0 : 0.0
++        let minimumWidth = CGFloat(itemCount) * 44.0 + inset * 2.0 + searchWidth
++        guard availableWidth >= minimumWidth else {
++            return nil
++        }
++
++        let preferredWidth: CGFloat
++        switch self.width {
++        case .compact: preferredWidth = min(500.0, availableWidth) - 28.0
++        case .standard: preferredWidth = min(500.0, availableWidth) - 12.0
++        case .large: preferredWidth = min(550.0, availableWidth) - 6.0
++        }
++
++        let tabsWidth = max(preferredWidth, minimumWidth) - searchWidth
++        let itemWidth = (tabsWidth - inset * 2.0) / CGFloat(itemCount)
++        let itemHeight = barHeight - inset * 2.0
++        let itemFrames = (0 ..< itemCount).map { index in
++            CGRect(x: inset + CGFloat(index) * itemWidth, y: inset, width: itemWidth, height: itemHeight)
++        }
++        return TabBarItemsLayout(size: CGSize(width: tabsWidth, height: barHeight), itemFrames: itemFrames)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarTitleLayout.swift b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarTitleLayout.swift
+new file mode 100644
+index 00000000..a2504abb
+--- /dev/null
++++ b/submodules/TelegramUI/Components/TabBarComponent/Sources/TabBarTitleLayout.swift
+@@ -0,0 +1,63 @@
++import CoreGraphics
++
++func shouldShowOnlySelectedTabTitle(
++    enabled: Bool,
++    hasMultipleTabs: Bool,
++    hasSelection: Bool,
++    isSearchActive: Bool,
++    usesAccessibilityText: Bool
++) -> Bool {
++    return enabled && hasMultipleTabs && hasSelection && !isSearchActive && !usesAccessibilityText
++}
++
++struct InlineTabTitleLayout {
++    private static let iconSlot: CGFloat = 44.0
++    private static let gap: CGFloat = 8.0
++    private static let padding: CGFloat = 12.0
++    private static let minimumLabelWidth: CGFloat = 24.0
++    private static let minimumTabWidth: CGFloat = 44.0
++
++    static func widths(availableWidth: CGFloat, selectedIndex: Int, count: Int, titleWidth: CGFloat) -> [CGFloat]? {
++        let labelOverhead = self.iconSlot + self.gap + self.padding * 2.0
++        let maximumSelectedWidth = availableWidth - CGFloat(count - 1) * self.minimumTabWidth
++        guard count > 1, (0..<count).contains(selectedIndex), titleWidth > 0.0, maximumSelectedWidth >= labelOverhead + self.minimumLabelWidth else {
++            return nil
++        }
++        let selectedWidth = min(maximumSelectedWidth, max(floor(availableWidth / CGFloat(count) * 1.1), ceil(titleWidth) + labelOverhead))
++        let otherWidth = floor((availableWidth - selectedWidth) / CGFloat(count - 1))
++        var result = Array(repeating: otherWidth, count: count)
++        result[selectedIndex] = availableWidth - otherWidth * CGFloat(count - 1)
++        return result
++    }
++
++    let iconCenterX: CGFloat
++    let title: CGRect
++
++    init(width: CGFloat, height: CGFloat, titleWidth: CGFloat, rightToLeft: Bool) {
++        let inset = Self.padding
++        let labelWidth = min(titleWidth, max(0.0, width - inset * 2.0 - Self.iconSlot - Self.gap))
++        let leadingEdge = floor((width - Self.iconSlot - Self.gap - labelWidth) * 0.5)
++        let titleLeft = leadingEdge + Self.iconSlot + Self.gap
++        let iconCenter = leadingEdge + Self.iconSlot * 0.5
++        self.iconCenterX = rightToLeft ? width - iconCenter : iconCenter
++        self.title = CGRect(x: rightToLeft ? width - titleLeft - labelWidth : titleLeft, y: 0.0, width: labelWidth, height: height)
++    }
++}
++
++func emphasizedTabWidths(availableWidth: CGFloat, naturalWidths: [CGFloat], selectedIndex: Int) -> [CGFloat]? {
++    let count = naturalWidths.count
++    let minimum: CGFloat = 44.0
++    guard count > 1, naturalWidths.indices.contains(selectedIndex),
++          availableWidth >= minimum * CGFloat(count) + 12.0 else {
++        return nil
++    }
++    let equalWidth = availableWidth / CGFloat(count)
++    let selectedWidth = min(availableWidth - minimum * CGFloat(count - 1), max(equalWidth * 1.5, naturalWidths[selectedIndex]))
++    let otherWidth = max(minimum, floor((availableWidth - selectedWidth) / CGFloat(count - 1)))
++    guard selectedWidth > otherWidth else {
++        return nil
++    }
++    var widths = Array(repeating: otherWidth, count: count)
++    widths[selectedIndex] = availableWidth - otherWidth * CGFloat(count - 1)
++    return widths
 +}
 diff --git a/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/RoundVideoCameraSettings.swift b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/RoundVideoCameraSettings.swift
 new file mode 100644
