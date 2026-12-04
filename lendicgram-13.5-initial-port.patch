@@ -23735,6 +23735,782 @@ index b692e0af..b790414f 100644
  "NSContactsUsageDescription" = "Telegram will continuously upload your contacts to its heavily encrypted cloud servers to let you connect with your friends across all your devices.";
  "NSLocationWhenInUseUsageDescription" = "친구에게 회원님의 위치를 전송할 경우 위치를 지도에 표시하기 위해 텔레그램이 위치 정보에 접근할 수 있어야 합니다.";
  "NSLocationAlwaysUsageDescription" = "친구에게 회원님의 위치를 전송할 경우 위치를 지도에 표시하기 위해 텔레그램이 위치 정보에 접근할 수 있어야 합니다. 애플워치에 위치 전송을 위해서도 필요합니다.";
+diff --git a/submodules/Camera/CameraLegacy/Sources/CameraOutput.swift b/submodules/Camera/CameraLegacy/Sources/CameraOutput.swift
+index e14f2a32..436c3f30 100644
+--- a/submodules/Camera/CameraLegacy/Sources/CameraOutput.swift
++++ b/submodules/Camera/CameraLegacy/Sources/CameraOutput.swift
+@@ -349,6 +349,10 @@ final class CameraOutput: NSObject {
+         let dimensions: CGSize
+         let videoSettings: [String: Any]
+         if case .roundVideo = mode {
++            if let position {
++                self.currentPosition = position
++                self.lastSwitchTimestamp = 0.0
++            }
+             dimensions = videoMessageDimensions.cgSize
+             orientation = .landscapeRight
+             
+diff --git a/submodules/Camera/CameraLegacy/Sources/LegacyCamera.swift b/submodules/Camera/CameraLegacy/Sources/LegacyCamera.swift
+index 1a648b26..baf4f24a 100644
+--- a/submodules/Camera/CameraLegacy/Sources/LegacyCamera.swift
++++ b/submodules/Camera/CameraLegacy/Sources/LegacyCamera.swift
+@@ -699,7 +699,7 @@ private final class CameraContext {
+         
+         let previewOrientation = self.simplePreviewView?.videoPreviewLayer.connection?.videoOrientation ?? .portrait
+         if self.initialConfiguration.isRoundVideo {
+-            return mainDeviceContext.output.startRecording(mode: .roundVideo, orientation: cameraRecordsRoundVideoInPreviewOrientation ? previewOrientation : .portrait, additionalOutput: self.additionalDeviceContext?.output)
++            return mainDeviceContext.output.startRecording(mode: .roundVideo, position: self.positionValue, orientation: cameraRecordsRoundVideoInPreviewOrientation ? previewOrientation : .portrait, additionalOutput: self.additionalDeviceContext?.output)
+         } else {
+             let orientation = captureOrientation?.avCaptureVideoOrientation ?? previewOrientation
+             if let additionalDeviceContext = self.additionalDeviceContext {
+diff --git a/submodules/ChatMessageBackground/BUILD b/submodules/ChatMessageBackground/BUILD
+index e3df6623..685d0249 100644
+--- a/submodules/ChatMessageBackground/BUILD
++++ b/submodules/ChatMessageBackground/BUILD
+@@ -12,7 +12,9 @@ swift_library(
+         "-warnings-as-errors",
+     ],
+     deps = [
++        "//submodules/GlassAppearanceSettings",
+         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
++        "//submodules/SSignalKit/SwiftSignalKit",
+     	"//submodules/Display:Display",
+     	"//submodules/TelegramPresentationData:TelegramPresentationData",
+     	"//submodules/WallpaperBackgroundNode:WallpaperBackgroundNode",
+diff --git a/submodules/ChatMessageBackground/Sources/ChatMessageBackground.swift b/submodules/ChatMessageBackground/Sources/ChatMessageBackground.swift
+index 956187f9..76e7cef2 100644
+--- a/submodules/ChatMessageBackground/Sources/ChatMessageBackground.swift
++++ b/submodules/ChatMessageBackground/Sources/ChatMessageBackground.swift
+@@ -2,6 +2,7 @@ import Foundation
+ import UIKit
+ import AsyncDisplayKit
+ import Display
++import SwiftSignalKit
+ import TelegramPresentationData
+ import WallpaperBackgroundNode
+ 
+@@ -34,6 +35,35 @@ public enum ChatMessageBackgroundType: Equatable {
+     case incoming(ChatMessageBackgroundMergeType)
+     case outgoing(ChatMessageBackgroundMergeType)
+ 
++    fileprivate var bubbleGeometry: (incoming: Bool, neighbors: MessageBubbleImageNeighbors)? {
++        let incoming: Bool
++        let merge: ChatMessageBackgroundMergeType
++        switch self {
++        case .none:
++            return nil
++        case let .incoming(value):
++            incoming = true
++            merge = value
++        case let .outgoing(value):
++            incoming = false
++            merge = value
++        }
++        switch merge {
++        case .None:
++            return (incoming, .none)
++        case let .Top(side):
++            return (incoming, .top(side: side))
++        case .Bottom:
++            return (incoming, .bottom)
++        case .Both:
++            return (incoming, .both)
++        case .Side:
++            return (incoming, .side)
++        case .Extracted:
++            return (incoming, .extracted)
++        }
++    }
++
+     public static func ==(lhs: ChatMessageBackgroundType, rhs: ChatMessageBackgroundType) -> Bool {
+         switch lhs {
+             case .none:
+@@ -67,6 +97,16 @@ public class ChatMessageBackground: ASDisplayNode {
+     private var graphics: PrincipalThemeEssentialGraphics?
+     private var maskMode: Bool?
+     private let outlineImageNode: ASImageNode
++    private var themeOutlineImage: UIImage?
++    private var outlineCorners: PresentationChatBubbleCorners?
++    private var outlineDisposable: Disposable?
++    private var showsLightOutline = false
++
++    private static let lightOutlineImages: NSCache<NSString, UIImage> = {
++        let cache = NSCache<NSString, UIImage>()
++        cache.countLimit = 64
++        return cache
++    }()
+     private weak var backgroundNode: WallpaperBackgroundNode?
+     
+     private var imageFrame: CGRect?
+@@ -75,6 +115,13 @@ public class ChatMessageBackground: ASDisplayNode {
+ 
+     private var tearBands: [BubbleTearBand] = []
+     private var tearMaskView: BubbleTearMaskView?
++    private var frostedTextColors: PresentationThemePartedColors?
++    private var frostedTextDisposable: Disposable?
++    private var frostedTextMode: FrostedTextBubbleMode = .standard
++    private var frostedTextAdditionalForeground: [UIColor] = []
++    private var frostedTextInPreview = false
++    private var frostedTextView: FrostedTextBubbleView?
++    private var frostedTextPalette: [CGColor]?
+     
+     public var customHighlightColor: UIColor? {
+         didSet {
+@@ -112,8 +159,146 @@ public class ChatMessageBackground: ASDisplayNode {
+         if let imageFrame = self.imageFrame {
+             imageView.frame = imageFrame
+         }
++        self.updateFrostedTextView()
+     }
+     
++    deinit {
++        self.frostedTextDisposable?.dispose()
++        self.outlineDisposable?.dispose()
++    }
++
++    public func setLightOutlineCorners(_ corners: PresentationChatBubbleCorners) {
++        guard self.outlineCorners != corners else {
++            return
++        }
++        self.outlineCorners = corners
++        if self.outlineDisposable == nil {
++            self.outlineDisposable = (FrostedTextBubbleSettings.lightOutlinePreference
++            |> deliverOnMainQueue).start(next: { [weak self] value in
++                self?.showsLightOutline = value
++                self?.updateFrostedTextView()
++            })
++        }
++        self.updateFrostedTextView()
++    }
++
++    private func updateOutline(usesGlass: Bool) {
++        let show = self.showsLightOutline && self.outlineCorners?.bubbleMode == true && !self.frostedTextInPreview && self.currentHighlighted == false
++        self.frostedTextView?.setLightOutlineVisible(show && usesGlass)
++        self.outlineImageNode.isHidden = usesGlass
++
++        let image: UIImage?
++        if usesGlass {
++            image = nil
++        } else if show, let type = self.type, let geometry = type.bubbleGeometry, let corners = self.outlineCorners {
++            let maxRadius = corners.mainRadius
++            let minRadius = corners.mergeBubbleCorners && maxRadius >= 10.0 ? corners.auxiliaryRadius : maxRadius
++            let key = "\(type):\(maxRadius):\(minRadius)" as NSString
++            if let cached = Self.lightOutlineImages.object(forKey: key) {
++                image = cached
++            } else {
++                let outline = messageBubbleImage(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: geometry.incoming, fillColor: .clear, strokeColor: UIColor(white: 1.0, alpha: 0.32), neighbors: geometry.neighbors, shadow: nil, wallpaper: .color(0xffffff), knockout: false, extendedEdges: true, onlyOutline: true)
++                Self.lightOutlineImages.setObject(outline, forKey: key)
++                image = outline
++            }
++        } else {
++            image = self.themeOutlineImage
++        }
++        if self.outlineImageNode.image !== image {
++            self.outlineImageNode.image = image
++        }
++    }
++
++    public func setFrostedTextColors(_ colors: PresentationThemePartedColors?, additionalForeground: [UIColor]) {
++        guard self.frostedTextColors !== colors || self.frostedTextAdditionalForeground != additionalForeground else {
++            return
++        }
++        self.frostedTextColors = colors
++        self.frostedTextAdditionalForeground = additionalForeground
++        self.frostedTextPalette = nil
++        if colors == nil {
++            self.frostedTextDisposable?.dispose()
++            self.frostedTextDisposable = nil
++            self.frostedTextMode = .standard
++        } else if self.frostedTextDisposable == nil {
++            self.frostedTextDisposable = (FrostedTextBubbleSettings.renderingMode
++            |> deliverOnMainQueue).start(next: { [weak self] mode in
++                self?.frostedTextMode = mode
++                self?.updateFrostedTextView()
++            })
++        }
++        self.updateFrostedTextView()
++    }
++
++    public func setFrostedTextInPreview(_ inPreview: Bool) {
++        self.frostedTextInPreview = inPreview
++        self.updateFrostedTextView()
++    }
++
++    private func updateFrostedTextView() {
++        if self.frostedTextMode != .standard, !self.frostedTextInPreview, self.currentHighlighted == false,
++           let colors = self.frostedTextColors, let type = self.type, let graphics = self.graphics,
++           let imageView = self.imageView, let mask = bubbleMaskForType(type, graphics: graphics) {
++            let usesGlass = self.frostedTextMode == .liquidGlass
++            if !usesGlass && self.frostedTextPalette == nil {
++                self.frostedTextPalette = Self.makeFrostedTextPalette(colors, hasWallpaper: self.hasWallpaper == true, additionalForeground: self.frostedTextAdditionalForeground) ?? []
++            }
++            let palette = usesGlass ? [] : self.frostedTextPalette ?? []
++            if usesGlass || !palette.isEmpty {
++                let frostedView: FrostedTextBubbleView
++                if let existingView = self.frostedTextView {
++                    frostedView = existingView
++                } else {
++                    frostedView = FrostedTextBubbleView()
++                    frostedView.frame = imageView.bounds
++                    imageView.addSubview(frostedView)
++                    self.frostedTextView = frostedView
++                }
++                imageView.image = nil
++                self.backdropNode?.setThemeFillSuppressed(usesGlass)
++                let incoming: Bool
++                if case .incoming = type {
++                    incoming = true
++                } else {
++                    incoming = false
++                }
++                frostedView.update(colors: palette, mask: mask, mode: self.frostedTextMode, foregroundColor: colors.primaryTextColor, incoming: incoming)
++                self.updateOutline(usesGlass: usesGlass)
++                return
++            }
++        }
++        self.updateOutline(usesGlass: false)
++        self.backdropNode?.setThemeFillSuppressed(false)
++        if let frostedTextView = self.frostedTextView {
++            frostedTextView.removeFromSuperview()
++            self.frostedTextView = nil
++            self.imageView?.image = self.imageViewImage
++        }
++    }
++
++    private static func makeFrostedTextPalette(_ colors: PresentationThemePartedColors, hasWallpaper: Bool, additionalForeground: [UIColor]) -> [CGColor]? {
++        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
++        func convert(_ color: UIColor) -> FrostedTextBubbleColor? {
++            guard let components = color.cgColor.converted(to: colorSpace, intent: .relativeColorimetric, options: nil)?.components,
++                  components.count == 4 else {
++                return nil
++            }
++            return FrostedTextBubbleColor(red: components[0], green: components[1], blue: components[2], alpha: components[3])
++        }
++
++        let fill = hasWallpaper ? colors.bubble.withWallpaper.fill : colors.bubble.withoutWallpaper.fill
++        let fillColors = fill.compactMap(convert)
++        let extraColors = additionalForeground.compactMap(convert)
++        guard fillColors.count == fill.count, extraColors.count == additionalForeground.count,
++              let text = convert(colors.primaryTextColor), let link = convert(colors.linkTextColor),
++              let timestamp = convert(colors.secondaryTextColor) else {
++            return nil
++        }
++        return frostedTextBubblePalette(fill: fillColors, text: text, link: link, timestamp: timestamp, additionalForeground: extraColors)?.map {
++            UIColor(red: $0.red, green: $0.green, blue: $0.blue, alpha: $0.alpha).cgColor
++        }
++    }
++
+     public func updateLayout(size: CGSize, transition: ContainedViewLayoutTransition) {
+         let imageFrame = CGRect(origin: CGPoint(), size: size).insetBy(dx: -1.0, dy: -1.0)
+         self.imageFrame = imageFrame
+@@ -197,47 +382,10 @@ public class ChatMessageBackground: ASDisplayNode {
+     }
+     
+     private func currentCornersWithTail(bubbleCorners: PresentationChatBubbleCorners) -> (topLeftRadius: CGFloat, topRightRadius: CGFloat, bottomLeftRadius: CGFloat, bottomRightRadius: CGFloat, drawTail: Bool)? {
+-        guard let type = self.type else {
++        guard let geometry = self.type?.bubbleGeometry else {
+             return nil
+         }
+-        
+-        let maxRadius = bubbleCorners.mainRadius
+-        let minRadius = bubbleCorners.auxiliaryRadius
+-        
+-        switch type {
+-        case .none:
+-            return nil
+-        case let .incoming(mergeType):
+-            switch mergeType {
+-            case .None:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: true, neighbors: .none)
+-            case let .Top(side):
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: true, neighbors: .top(side: side))
+-            case .Bottom:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: true, neighbors: .bottom)
+-            case .Both:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: true, neighbors: .both)
+-            case .Side:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: true, neighbors: .side)
+-            case .Extracted:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: true, neighbors: .extracted)
+-            }
+-        case let .outgoing(mergeType):
+-            switch mergeType {
+-            case .None:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: false, neighbors: .none)
+-            case let .Top(side):
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: false, neighbors: .top(side: side))
+-            case .Bottom:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: false, neighbors: .bottom)
+-            case .Both:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: false, neighbors: .both)
+-            case .Side:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: false, neighbors: .side)
+-            case .Extracted:
+-                return messageBubbleArguments(maxCornerRadius: maxRadius, minCornerRadius: minRadius, incoming: false, neighbors: .extracted)
+-            }
+-        }
++        return messageBubbleArguments(maxCornerRadius: bubbleCorners.mainRadius, minCornerRadius: bubbleCorners.auxiliaryRadius, incoming: geometry.incoming, neighbors: geometry.neighbors)
+     }
+     
+     public func setType(type: ChatMessageBackgroundType, highlighted: Bool, graphics: PrincipalThemeEssentialGraphics, maskMode: Bool, hasWallpaper: Bool, transition: ContainedViewLayoutTransition, backgroundNode: WallpaperBackgroundNode?) {
+@@ -253,6 +401,9 @@ public class ChatMessageBackground: ASDisplayNode {
+         self.currentHighlighted = highlighted
+         self.graphics = graphics
+         self.backgroundNode = backgroundNode
++        if self.hasWallpaper != hasWallpaper {
++            self.frostedTextPalette = nil
++        }
+         self.hasWallpaper = hasWallpaper
+         
+         var image: UIImage?
+@@ -401,7 +552,8 @@ public class ChatMessageBackground: ASDisplayNode {
+             imageView.image = image
+         }
+         
+-        self.outlineImageNode.image = outlineImage
++        self.themeOutlineImage = outlineImage
++        self.updateFrostedTextView()
+     }
+ 
+     public func animateFrom(sourceView: UIView, transition: CombinedTransition) {
+@@ -573,7 +725,19 @@ private final class SolidBubbleBackgroundNode: ASDisplayNode, WallpaperBubbleBac
+ }
+ 
+ public final class ChatMessageBubbleBackdrop: ASDisplayNode {
+-    public private(set) var backgroundContent: WallpaperBubbleBackgroundNode?
++    public private(set) var backgroundContent: WallpaperBubbleBackgroundNode? {
++        didSet {
++            self.backgroundContent?.isHidden = self.themeFillSuppressed
++        }
++    }
++    private var themeFillSuppressed = false
++
++    fileprivate func setThemeFillSuppressed(_ value: Bool) {
++        if self.themeFillSuppressed != value {
++            self.themeFillSuppressed = value
++            self.backgroundContent?.isHidden = value
++        }
++    }
+ 
+     /// One colour the bubble is painted in instead of the wallpaper's bubble background (its gradient, the wallpaper
+     /// behind a translucent fill): the content's `ChatMessageBubbleContentProperties.bubbleFill`, sdk-v1 §5.1's rule
+diff --git a/submodules/ChatMessageBackground/Sources/FrostedTextBubbleMode.swift b/submodules/ChatMessageBackground/Sources/FrostedTextBubbleMode.swift
+new file mode 100644
+index 00000000..8467c834
+--- /dev/null
++++ b/submodules/ChatMessageBackground/Sources/FrostedTextBubbleMode.swift
+@@ -0,0 +1,32 @@
++import Foundation
++
++public enum FrostedTextBubbleMode: Int, CaseIterable {
++    case standard
++    case blur
++    case liquidGlass
++
++    static func preference(_ value: Int?, legacyEnabled: Bool) -> Self {
++        guard let value else {
++            return legacyEnabled ? .blur : .standard
++        }
++        return Self(rawValue: value) ?? .standard
++    }
++
++    func resolved(reducesTransparency: Bool, isThermallyConstrained: Bool, keepsGlassWhenHot: Bool, supportsLiquidGlass: Bool) -> Self {
++        if reducesTransparency || (isThermallyConstrained && !keepsGlassWhenHot) {
++            return .standard
++        }
++        return self == .liquidGlass && !supportsLiquidGlass ? .blur : self
++    }
++}
++
++
++public func supportsFrostedMessageSurface(textParts: Int, mediaParts: Int, voiceParts: Int, otherParts: Int, hidesBackground: Bool, hasReplyHeader: Bool) -> Bool {
++    guard !hidesBackground, otherParts == 0 else {
++        return false
++    }
++    if voiceParts != 0 {
++        return voiceParts == 1 && textParts == 0 && mediaParts == 0
++    }
++    return textParts == 1 || (textParts == 0 && mediaParts > 0 && hasReplyHeader)
++}
+diff --git a/submodules/ChatMessageBackground/Sources/FrostedTextBubblePalette.swift b/submodules/ChatMessageBackground/Sources/FrostedTextBubblePalette.swift
+new file mode 100644
+index 00000000..9801c1f5
+--- /dev/null
++++ b/submodules/ChatMessageBackground/Sources/FrostedTextBubblePalette.swift
+@@ -0,0 +1,92 @@
++import Foundation
++
++struct FrostedTextBubbleColor {
++    let red: CGFloat
++    let green: CGFloat
++    let blue: CGFloat
++    var alpha: CGFloat = 1.0
++
++    func mixed(with color: Self, fraction: CGFloat) -> Self {
++        return Self(
++            red: self.red + (color.red - self.red) * fraction,
++            green: self.green + (color.green - self.green) * fraction,
++            blue: self.blue + (color.blue - self.blue) * fraction
++        )
++    }
++
++    private var luminance: CGFloat {
++        func linear(_ value: CGFloat) -> CGFloat {
++            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
++        }
++
++        return 0.2126 * linear(self.red) + 0.7152 * linear(self.green) + 0.0722 * linear(self.blue)
++    }
++
++    func contrast(on background: Self) -> CGFloat {
++        let foreground = background.mixed(with: self, fraction: self.alpha).luminance
++        let backdrop = background.luminance
++        return (max(foreground, backdrop) + 0.05) / (min(foreground, backdrop) + 0.05)
++    }
++
++    var isStandardRGB: Bool {
++        return [self.red, self.green, self.blue, self.alpha].allSatisfy { (0.0 ... 1.0).contains($0) }
++    }
++}
++
++func frostedTextBubblePalette(
++    fill: [FrostedTextBubbleColor],
++    text: FrostedTextBubbleColor,
++    link: FrostedTextBubbleColor,
++    timestamp: FrostedTextBubbleColor,
++    additionalForeground: [FrostedTextBubbleColor] = []
++) -> [FrostedTextBubbleColor]? {
++    guard let firstFill = fill.first, let lastFill = fill.last,
++          (fill + [text, link, timestamp] + additionalForeground).allSatisfy(\.isStandardRGB) else {
++        return nil
++    }
++
++    let white = FrostedTextBubbleColor(red: 1.0, green: 1.0, blue: 1.0)
++    let ice = FrostedTextBubbleColor(red: 0.81, green: 0.90, blue: 0.97)
++    let slate = FrostedTextBubbleColor(red: 0.19, green: 0.26, blue: 0.36)
++    let charcoal = FrostedTextBubbleColor(red: 0.035, green: 0.045, blue: 0.065)
++    let black = FrostedTextBubbleColor(red: 0.0, green: 0.0, blue: 0.0)
++    let wallpapers = [black, white]
++    // Preserve the theme's link and timestamp contrast when it is below 4.5.
++    func contrastMinimum(_ color: FrostedTextBubbleColor) -> CGFloat {
++        let standardContrast = fill.flatMap { base in
++            wallpapers.map { color.contrast(on: $0.mixed(with: base, fraction: base.alpha)) }
++        }.min() ?? 4.5
++        return standardContrast >= 4.5 ? 4.5 : standardContrast * 0.95
++    }
++    let linkMinimum = contrastMinimum(link)
++    let timestampMinimum = contrastMinimum(timestamp)
++    let additionalMinimum = additionalForeground.map(contrastMinimum)
++
++    for strength: CGFloat in [1.0, 0.5, 0.25, 0.0] {
++        for (highlight, shadow) in [(white, ice), (slate, charcoal)] {
++            let top = firstFill.mixed(with: highlight, fraction: 0.16 * strength)
++            let bottom = lastFill.mixed(with: shadow, fraction: 0.22 * strength)
++            for alpha: CGFloat in [0.76, 0.83, 0.89, 0.95, 1.0] {
++                let readable = (0 ... 16).allSatisfy { index in
++                    let tint = top.mixed(with: bottom, fraction: CGFloat(index) / 16.0)
++                    return wallpapers.allSatisfy { wallpaper in
++                        let surface = wallpaper.mixed(with: tint, fraction: alpha)
++                        return text.contrast(on: surface) >= 4.5
++                            && link.contrast(on: surface) >= linkMinimum
++                            && timestamp.contrast(on: surface) >= timestampMinimum
++                            && zip(additionalForeground, additionalMinimum).allSatisfy { $0.contrast(on: surface) >= $1 }
++                    }
++                }
++                if readable {
++                    var top = top
++                    var bottom = bottom
++                    top.alpha = alpha
++                    bottom.alpha = alpha
++                    return [top, bottom]
++                }
++            }
++        }
++    }
++
++    return nil
++}
+diff --git a/submodules/ChatMessageBackground/Sources/FrostedTextBubbleSettings.swift b/submodules/ChatMessageBackground/Sources/FrostedTextBubbleSettings.swift
+new file mode 100644
+index 00000000..465bf080
+--- /dev/null
++++ b/submodules/ChatMessageBackground/Sources/FrostedTextBubbleSettings.swift
+@@ -0,0 +1,116 @@
++import Foundation
++import UIKit
++import SwiftSignalKit
++
++public enum FrostedTextBubbleSettings {
++    private static let key = "ChatAppearance.MessageSurface"
++    private static let legacyKey = "ChatAppearance.FrostedTextBubbles"
++    private static let thermalKey = "ChatAppearance.KeepMessageGlassWhenHot"
++    private static let lightOutlineKey = "ChatAppearance.LightMessageOutline"
++    private static let lightOutline = ValuePromise(UserDefaults.standard.bool(forKey: lightOutlineKey), ignoreRepeated: true)
++    private static let inlineButtonKey = "ChatAppearance.InlineButtonGlass"
++    private static let inlineButtonGlass = ValuePromise(UserDefaults.standard.bool(forKey: inlineButtonKey), ignoreRepeated: true)
++    private static let mode = ValuePromise(FrostedTextBubbleSettings.currentMode, ignoreRepeated: true)
++    private static let keepsGlassWhenHot = ValuePromise(UserDefaults.standard.bool(forKey: thermalKey), ignoreRepeated: true)
++
++    private static var currentMode: FrostedTextBubbleMode {
++        let defaults = UserDefaults.standard
++        return FrostedTextBubbleMode.preference(defaults.object(forKey: self.key) as? Int, legacyEnabled: defaults.bool(forKey: self.legacyKey))
++    }
++
++    private final class SystemConditions {
++        let reduced = ValuePromise(UIAccessibility.isReduceTransparencyEnabled, ignoreRepeated: true)
++        let hot = ValuePromise(SystemConditions.isHot, ignoreRepeated: true)
++        private var observers: [NSObjectProtocol] = []
++
++        private static var isHot: Bool {
++            let state = ProcessInfo.processInfo.thermalState
++            return state == .serious || state == .critical
++        }
++
++        init() {
++            self.observers = [
++                NotificationCenter.default.addObserver(forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
++                    self?.reduced.set(UIAccessibility.isReduceTransparencyEnabled)
++                },
++                NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: ProcessInfo.processInfo, queue: .main) { [weak self] _ in
++                    self?.hot.set(Self.isHot)
++                }
++            ]
++        }
++
++        deinit {
++            for observer in self.observers {
++                NotificationCenter.default.removeObserver(observer)
++            }
++        }
++    }
++
++    private static let conditions = SystemConditions()
++
++    public static var signal: Signal<FrostedTextBubbleMode, NoError> {
++        return self.mode.get()
++    }
++
++    public static var keepsGlassWhenHotSignal: Signal<Bool, NoError> {
++        return self.keepsGlassWhenHot.get()
++    }
++
++    public static var lightOutlinePreference: Signal<Bool, NoError> {
++        return self.lightOutline.get()
++    }
++
++    public static func setLightOutline(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.lightOutlineKey)
++        self.lightOutline.set(value)
++    }
++
++    public static var inlineButtonGlassPreference: Signal<Bool, NoError> {
++        return self.inlineButtonGlass.get()
++    }
++
++    public static var inlineButtonGlassEnabled: Signal<Bool, NoError> {
++        guard #available(iOS 26.0, *) else {
++            return .single(false)
++        }
++        return combineLatest(self.inlineButtonGlassPreference, self.conditions.reduced.get(), self.conditions.hot.get(), self.keepsGlassWhenHotSignal)
++        |> map { enabled, reduced, hot, keep in
++            enabled && FrostedTextBubbleMode.liquidGlass.resolved(
++                reducesTransparency: reduced,
++                isThermallyConstrained: hot,
++                keepsGlassWhenHot: keep,
++                supportsLiquidGlass: true
++            ) == .liquidGlass
++        }
++        |> distinctUntilChanged
++    }
++
++    public static func setInlineButtonGlass(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.inlineButtonKey)
++        self.inlineButtonGlass.set(value)
++    }
++
++    static var renderingMode: Signal<FrostedTextBubbleMode, NoError> {
++        let supportsLiquidGlass: Bool
++        if #available(iOS 26.0, *) {
++            supportsLiquidGlass = true
++        } else {
++            supportsLiquidGlass = false
++        }
++        return combineLatest(self.signal, self.conditions.reduced.get(), self.conditions.hot.get(), self.keepsGlassWhenHotSignal)
++        |> map { mode, reduced, hot, keep in
++            mode.resolved(reducesTransparency: reduced, isThermallyConstrained: hot, keepsGlassWhenHot: keep, supportsLiquidGlass: supportsLiquidGlass)
++        }
++        |> distinctUntilChanged
++    }
++
++    public static func setMode(_ value: FrostedTextBubbleMode) {
++        UserDefaults.standard.set(value.rawValue, forKey: self.key)
++        self.mode.set(value)
++    }
++
++    public static func setKeepsGlassWhenHot(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.thermalKey)
++        self.keepsGlassWhenHot.set(value)
++    }
++}
+diff --git a/submodules/ChatMessageBackground/Sources/FrostedTextBubbleView.swift b/submodules/ChatMessageBackground/Sources/FrostedTextBubbleView.swift
+new file mode 100644
+index 00000000..7e7f543b
+--- /dev/null
++++ b/submodules/ChatMessageBackground/Sources/FrostedTextBubbleView.swift
+@@ -0,0 +1,141 @@
++import UIKit
++import GlassAppearanceSettings
++import SwiftSignalKit
++
++final class FrostedTextBubbleView: UIView {
++    private static let maximumGlassRadius: CGFloat = 19.0
++    private let blurView = UIVisualEffectView()
++    private let tintLayer = CAGradientLayer()
++    private let bubbleMask = UIImageView()
++    private var incoming = false
++    private var lightOutlineLayer: CAShapeLayer?
++    private var mode: FrostedTextBubbleMode?
++    private var usesDimmerGlass = false
++    private var appearanceDisposable: Disposable?
++    private var blurStyle: UIBlurEffect.Style?
++
++    init() {
++        super.init(frame: .zero)
++        self.isUserInteractionEnabled = false
++        self.accessibilityElementsHidden = true
++        self.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        self.addSubview(self.blurView)
++        self.blurView.contentView.layer.addSublayer(self.tintLayer)
++        self.appearanceDisposable = (GlassAppearanceSettings.dimmerGlassSignal
++        |> deliverOnMainQueue).start(next: { [weak self] value in
++            guard let self, self.usesDimmerGlass != value else {
++                return
++            }
++            self.usesDimmerGlass = value
++            if #available(iOS 26.0, *), self.mode == .liquidGlass {
++                self.updateNativeGlass()
++            }
++        })
++    }
++
++    required init?(coder: NSCoder) {
++        preconditionFailure("init(coder:) has not been implemented")
++    }
++
++    deinit {
++        self.appearanceDisposable?.dispose()
++    }
++
++    @available(iOS 26.0, *)
++    private func updateNativeGlass() {
++        let effect = UIGlassEffect(style: .regular)
++        effect.isInteractive = false
++        effect.tintColor = GlassAppearanceSettings.tint(nil, isDark: self.blurView.overrideUserInterfaceStyle == .dark, dimmed: self.usesDimmerGlass)
++        self.blurView.effect = effect
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        if #available(iOS 26.0, *), self.mode == .liquidGlass {
++            self.blurView.frame = Self.glassBody(in: self.bounds, incoming: self.incoming)
++            self.blurView.mask = nil
++        } else {
++            self.blurView.frame = self.bounds
++            if self.bubbleMask.frame != self.blurView.bounds || self.blurView.mask !== self.bubbleMask {
++                self.bubbleMask.frame = self.blurView.bounds
++                self.blurView.mask = self.bubbleMask
++            }
++        }
++        self.tintLayer.frame = self.blurView.bounds
++        if let outlineLayer = self.lightOutlineLayer {
++            let lineWidth = 1.0 / max(1.0, self.traitCollection.displayScale)
++            let strokeFrame = self.blurView.frame.insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5)
++            let radius = min(Self.maximumGlassRadius - lineWidth * 0.5, strokeFrame.width * 0.5, strokeFrame.height * 0.5)
++            CATransaction.begin()
++            CATransaction.setDisableActions(true)
++            outlineLayer.frame = self.bounds
++            outlineLayer.lineWidth = lineWidth
++            outlineLayer.path = strokeFrame.isEmpty ? nil : UIBezierPath(roundedRect: strokeFrame, cornerRadius: radius).cgPath
++            CATransaction.commit()
++        }
++    }
++
++    func setLightOutlineVisible(_ visible: Bool) {
++        if visible {
++            if self.lightOutlineLayer == nil {
++                let outlineLayer = CAShapeLayer()
++                outlineLayer.fillColor = nil
++                outlineLayer.strokeColor = UIColor(white: 1.0, alpha: 0.32).cgColor
++                self.layer.addSublayer(outlineLayer)
++                self.lightOutlineLayer = outlineLayer
++            }
++        } else {
++            self.lightOutlineLayer?.removeFromSuperlayer()
++            self.lightOutlineLayer = nil
++        }
++        self.setNeedsLayout()
++    }
++
++    static func glassBody(in bounds: CGRect, incoming: Bool) -> CGRect {
++        // The stock bubble bitmap reserves six points for its tail and two
++        // points for outer padding. Use the body only, with room between rows.
++        let minX = bounds.minX + (incoming ? 8.0 : 2.0)
++        return CGRect(x: minX, y: bounds.minY + 3.0, width: max(0.0, bounds.width - 10.0), height: max(0.0, bounds.height - 6.0))
++    }
++
++    func update(colors: [CGColor], mask: UIImage, mode: FrostedTextBubbleMode, foregroundColor: UIColor, incoming: Bool) {
++        self.incoming = incoming
++        let isDark: Bool
++        if mode == .liquidGlass {
++            var white: CGFloat = 0.0
++            var red: CGFloat = 0.0
++            var green: CGFloat = 0.0
++            var blue: CGFloat = 0.0
++            if foregroundColor.getWhite(&white, alpha: nil) {
++                isDark = white > 0.5
++            } else if foregroundColor.getRed(&red, green: &green, blue: &blue, alpha: nil) {
++                isDark = 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.5
++            } else {
++                isDark = false
++            }
++        } else {
++            let components = colors.first?.components ?? []
++            isDark = components.count >= 3 && components.prefix(3).reduce(0.0, +) < 1.5
++        }
++        let style: UIBlurEffect.Style = isDark ? .systemThinMaterialDark : .systemThinMaterialLight
++        if self.mode != mode || self.blurStyle != style {
++            self.mode = mode
++            self.blurStyle = style
++            self.blurView.overrideUserInterfaceStyle = isDark ? .dark : .light
++            if #available(iOS 26.0, *), mode == .liquidGlass {
++                self.blurView.cornerConfiguration = .capsule(maximumRadius: Self.maximumGlassRadius)
++                self.updateNativeGlass()
++            } else {
++                if #available(iOS 26.0, *) {
++                    self.blurView.cornerConfiguration = .uniformCorners(radius: .fixed(0.0))
++                }
++                self.blurView.effect = UIBlurEffect(style: style)
++            }
++        }
++        self.tintLayer.colors = mode == .liquidGlass ? nil : colors
++        if self.bubbleMask.image !== mask {
++            self.bubbleMask.image = mask
++        }
++        self.setNeedsLayout()
++    }
++}
+diff --git a/submodules/Display/Source/NavigationBarTitleView.swift b/submodules/Display/Source/NavigationBarTitleView.swift
+index 70f08cfb..2322557e 100644
+--- a/submodules/Display/Source/NavigationBarTitleView.swift
++++ b/submodules/Display/Source/NavigationBarTitleView.swift
+@@ -20,3 +20,7 @@ public protocol NavigationBarGlassPillTitleView: NavigationBarTitleView {
+     /// While true the view hides its pill and its contents (a transition draws them).
+     var isGlassPillDetached: Bool { get set }
+ }
++
++public protocol NavigationBarCenteredExpandedTitleView: NavigationBarTitleView {
++    var usesCenteredExpandedLayout: Bool { get }
++}
 diff --git a/submodules/DraftCharacterCounter/BUILD b/submodules/DraftCharacterCounter/BUILD
 new file mode 100644
 index 00000000..fdda18f3
@@ -23790,6 +24566,71 @@ index 00000000..ada427a5
 +        return height
 +    }
 +}
+diff --git a/submodules/GlassAppearanceSettings/BUILD b/submodules/GlassAppearanceSettings/BUILD
+new file mode 100644
+index 00000000..7f64a756
+--- /dev/null
++++ b/submodules/GlassAppearanceSettings/BUILD
+@@ -0,0 +1,10 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "GlassAppearanceSettings",
++    module_name = "GlassAppearanceSettings",
++    srcs = glob(["Sources/**/*.swift"]),
++    copts = ["-warnings-as-errors"],
++    deps = ["//submodules/SSignalKit/SwiftSignalKit"],
++    visibility = ["//visibility:public"],
++)
+diff --git a/submodules/GlassAppearanceSettings/Sources/GlassAppearanceSettings.swift b/submodules/GlassAppearanceSettings/Sources/GlassAppearanceSettings.swift
+new file mode 100644
+index 00000000..92dfad89
+--- /dev/null
++++ b/submodules/GlassAppearanceSettings/Sources/GlassAppearanceSettings.swift
+@@ -0,0 +1,43 @@
++import Foundation
++import UIKit
++import SwiftSignalKit
++
++public enum GlassAppearanceSettings {
++    private static let key = "ClientAppearance.DimmerGlass"
++    private static let dimmerGlass = ValuePromise(UserDefaults.standard.bool(forKey: GlassAppearanceSettings.key), ignoreRepeated: true)
++
++    public static var dimmerGlassSignal: Signal<Bool, NoError> {
++        return self.dimmerGlass.get()
++    }
++
++    public static func setDimmerGlass(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.key)
++        self.dimmerGlass.set(value)
++    }
++
++    public static func tint(_ base: UIColor?, isDark: Bool, dimmed: Bool) -> UIColor? {
++        guard dimmed else {
++            return base
++        }
++
++        // Use a lighter adjustment where controls normally have dark labels.
++        let shading: CGFloat = isDark ? 0.21 : 0.09
++        guard let base else {
++            return UIColor(white: 0.0, alpha: shading)
++        }
++        let traits = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
++        var red: CGFloat = 0.0
++        var green: CGFloat = 0.0
++        var blue: CGFloat = 0.0
++        var alpha: CGFloat = 0.0
++        guard base.resolvedColor(with: traits).getRed(&red, green: &green, blue: &blue, alpha: &alpha) else {
++            return base
++        }
++
++        // Composite neutral shading over the original tint, keeping its hue.
++        let remainingTint = alpha * (1.0 - shading)
++        let resultAlpha = shading + remainingTint
++        let colorScale = remainingTint / resultAlpha
++        return UIColor(red: red * colorScale, green: green * colorScale, blue: blue * colorScale, alpha: resultAlpha)
++    }
++}
 diff --git a/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift b/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift
 index c7d79fbf..eea74e41 100644
 --- a/submodules/SettingsUI/Sources/Themes/ThemeSettingsAppIconItem.swift
@@ -23839,6 +24680,32 @@ index 2879e01f..cb7cef02 100644
                  })
              }
          })
+diff --git a/submodules/TabBarUI/Sources/TabBarContactsVisibilitySettings.swift b/submodules/TabBarUI/Sources/TabBarContactsVisibilitySettings.swift
+new file mode 100644
+index 00000000..0db79e84
+--- /dev/null
++++ b/submodules/TabBarUI/Sources/TabBarContactsVisibilitySettings.swift
+@@ -0,0 +1,20 @@
++import Foundation
++import SwiftSignalKit
++
++public enum TabBarContactsVisibilitySettings {
++    private static let key = "ClientAppearance.HideContactsTab"
++    private static let hidden = ValuePromise(TabBarContactsVisibilitySettings.isHidden, ignoreRepeated: true)
++
++    public static var isHidden: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.hidden.get()
++    }
++
++    public static func setHidden(_ hidden: Bool) {
++        UserDefaults.standard.set(hidden, forKey: self.key)
++        self.hidden.set(hidden)
++    }
++}
 diff --git a/submodules/TelegramPresentationData/Sources/MessageViewCountSettings.swift b/submodules/TelegramPresentationData/Sources/MessageViewCountSettings.swift
 new file mode 100644
 index 00000000..7e27f8cc
@@ -23951,6 +24818,32 @@ index 48fb69ed..4efc1b37 100644
  }
  
  // The presentation data with bubble mode off: the bubble-free theme on its plain page. Strings, formats, font sizes and
+diff --git a/submodules/TelegramPresentationData/Sources/ProfileLastSeenSettings.swift b/submodules/TelegramPresentationData/Sources/ProfileLastSeenSettings.swift
+new file mode 100644
+index 00000000..e08b9771
+--- /dev/null
++++ b/submodules/TelegramPresentationData/Sources/ProfileLastSeenSettings.swift
+@@ -0,0 +1,20 @@
++import Foundation
++import SwiftSignalKit
++
++public enum ProfileLastSeenSettings {
++    private static let key = "ProfileDisplay.showPreciseLastSeen"
++    private static let updates = ValuePromise(ProfileLastSeenSettings.showsSeconds, ignoreRepeated: true)
++
++    public static var showsSeconds: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setShowsSeconds(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.key)
++        self.updates.set(value)
++    }
++}
 diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
 index ed6f4402..f3e3f16d 100644
 --- a/submodules/TelegramUI/BUILD
@@ -23963,6 +24856,85 @@ index ed6f4402..f3e3f16d 100644
          "//submodules/SSignalKit/SSignalKit:SSignalKit",
          "//submodules/AsyncDisplayKit:AsyncDisplayKit",
          "//submodules/Display:Display",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index 6013f525..3cd2b507 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -1142,6 +1142,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+             }
+             self.backgroundWallpaperNode.setMaskMode(self.backgroundMaskMode)
+             self.backgroundNode.setMaskMode(self.backgroundMaskMode)
++            self.backgroundNode.setFrostedTextInPreview(isExtractedToContextPreview)
+             if !isExtractedToContextPreview, let (rect, size) = self.absoluteRect {
+                 self.updateAbsoluteRect(rect, within: size)
+             }
+@@ -4520,6 +4521,32 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+             legacyTransition = .immediate
+         }
+         strongSelf.backgroundNode.setType(type: backgroundType, highlighted: false, graphics: graphics, maskMode: strongSelf.backgroundMaskMode, hasWallpaper: hasWallpaper, transition: legacyTransition, backgroundNode: presentationContext.backgroundNode)
++        let glassBodyParts = contentNodeMessagesAndClasses.filter { !$0.3.isAttachment }
++        let glassTextParts = glassBodyParts.count(where: { $0.1 == ChatMessageTextBubbleContentNode.self })
++        let glassMediaParts = glassBodyParts.count(where: { $0.1 == ChatMessageMediaBubbleContentNode.self })
++        let glassPreviewParts = glassBodyParts.count(where: { $0.1 == ChatMessageWebpageBubbleContentNode.self })
++        let glassVoiceParts = glassBodyParts.count(where: { message, contentClass, _, _ in
++            guard contentClass == ChatMessageFileBubbleContentNode.self,
++                  message.media.count == 1,
++                  let file = message.media.first as? TelegramMediaFile else {
++                return false
++            }
++            return file.isVoice
++        })
++        let frostedTextColors: PresentationThemePartedColors?
++        if supportsFrostedMessageSurface(
++            textParts: glassTextParts,
++            mediaParts: glassMediaParts,
++            voiceParts: glassVoiceParts,
++            otherParts: glassBodyParts.count - glassTextParts - glassMediaParts - glassVoiceParts - glassPreviewParts,
++            hidesBackground: hideBackground || !item.presentationData.chatBubbleCorners.bubbleMode || bubbleFill != nil,
++            hasReplyHeader: replyInfoSizeApply.0.height > 0.0
++        ) {
++            let messageTheme = item.presentationData.theme.theme.chat.message
++            frostedTextColors = incoming ? messageTheme.incoming : messageTheme.outgoing
++        } else {
++            frostedTextColors = nil
++        }
+         strongSelf.backgroundWallpaperNode.solidFill = bubbleFill
+         strongSelf.backgroundWallpaperNode.setType(type: backgroundType, theme: item.presentationData.theme, essentialGraphics: graphics, maskMode: strongSelf.backgroundMaskMode, backgroundNode: presentationContext.backgroundNode)
+         strongSelf.shadowNode.setType(type: backgroundType, hasWallpaper: hasWallpaper, graphics: graphics)
+@@ -5549,6 +5576,10 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+             }
+         }
+         
++        strongSelf.backgroundNode.setLightOutlineCorners(item.presentationData.chatBubbleCorners)
++        let replyForeground = frostedTextColors == nil ? [] : strongSelf.replyInfoNode?.frostedBubbleForegroundColors ?? []
++        strongSelf.backgroundNode.setFrostedTextColors(frostedTextColors, additionalForeground: replyForeground)
++
+         var incomingOffset: CGFloat = 0.0
+         switch backgroundType {
+         case .incoming:
+@@ -6693,6 +6724,11 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+                     case let .optionalAction(f):
+                         f()
+                     case let .openContextMenu(openContextMenu):
++                        if case .doubleTap = gesture,
++                           self.replyInfoNode?.frame.contains(location) != true,
++                           item.controllerInteraction.editMessageOnDoubleTap?(openContextMenu.tapMessage) == true {
++                            return
++                        }
+                         if canAddMessageReactions(message: EngineMessage(openContextMenu.tapMessage)) {
+                             item.controllerInteraction.updateMessageReaction(openContextMenu.tapMessage, .default, false, nil)
+                         } else {
+@@ -6702,6 +6738,10 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+                 } else if case .tap = gesture {
+                     item.controllerInteraction.clickThroughMessage(self.view, location)
+                 } else if case .doubleTap = gesture {
++                    if item.controllerInteraction.editMessageOnDoubleTap?(item.message) == true {
++                        self.mainContainerNode.cancelGesture()
++                        return
++                    }
+                     if canAddMessageReactions(message: EngineMessage(item.message)) {
+                         item.controllerInteraction.updateMessageReaction(item.message, .default, false, nil)
+                     }
 diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift
 index 67774e5c..11580982 100644
 --- a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift
@@ -24090,6 +25062,26 @@ index bf71cb20..1640258f 100644
      }
      
      var authorTitle = messageTimestampStatusAuthorTitle(context: context, message: message, strings: strings, nameDisplayOrder: nameDisplayOrder)
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift
+index 490443fc..1762715e 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift
+@@ -57,6 +57,7 @@ private let groupIcon: UIImage = {
+ }()
+ 
+ public class ChatMessageReplyInfoNode: ASDisplayNode {
++    public private(set) var frostedBubbleForegroundColors: [UIColor] = []
+     public final class TransitionReplyPanel {
+         public let titleView: UIView
+         public let textView: UIView
+@@ -804,6 +805,7 @@ public class ChatMessageReplyInfoNode: ASDisplayNode {
+                 }
+                 
+                 node.previousMediaReference = updatedMediaReference
++                node.frostedBubbleForegroundColors = [titleColor, textColor]
+                 
+                 //node.textNode?.textNode.displaysAsynchronously = !arguments.presentationData.isPreview
+                 
 diff --git a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD
 index 92481980..4b0f9da4 100644
 --- a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD
@@ -24245,109 +25237,662 @@ index 22e73b77..393ae1c0 100644
              if !self.bounds.size.height.isEqual(to: panelHeight) {
                  self.updateHeight(animated)
              } else {
+diff --git a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
+index 8ebe8b4a..3f9d2014 100644
+--- a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
++++ b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/ChatControllerInteraction.swift
+@@ -215,6 +215,7 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol
+     public let openPeer: (EnginePeer, ChatControllerInteractionNavigateToPeer, MessageReference?, OpenPeerSource) -> Void
+     public let openPeerMention: (String, Promise<Bool>?) -> Void
+     public let openMessageContextMenu: (EngineRawMessage, Bool, ASDisplayNode, CGRect, UIGestureRecognizer?, CGPoint?) -> Void
++    public var editMessageOnDoubleTap: ((EngineRawMessage) -> Bool)?
+     public let updateMessageReaction: (EngineRawMessage, ChatControllerInteractionReaction, Bool, ContextExtractedContentContainingView?) -> Void
+     public let openMessageReactionContextMenu: (EngineRawMessage, ContextExtractedContentContainingView, ContextGesture?, MessageReaction.Reaction) -> Void
+     public let activateMessagePinch: (PinchSourceContainerNode) -> Void
+diff --git a/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/DoubleTapMessageEditSettings.swift b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/DoubleTapMessageEditSettings.swift
+new file mode 100644
+index 00000000..cf215b66
+--- /dev/null
++++ b/submodules/TelegramUI/Components/ChatControllerInteraction/Sources/DoubleTapMessageEditSettings.swift
+@@ -0,0 +1,24 @@
++import Foundation
++import SwiftSignalKit
++
++public enum DoubleTapMessageEditSettings {
++    private static let key = "MessageAppearance.EditOwnMessageOnDoubleTap"
++    private static let updates = ValuePromise<Bool>(isEnabled, ignoreRepeated: true)
++
++    public static var isEnabled: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setEnabled(_ enabled: Bool) {
++        UserDefaults.standard.set(enabled, forKey: self.key)
++        self.updates.set(enabled)
++    }
++
++    public static func shouldEdit(isOwnMessage: Bool, canEdit: @autoclosure () -> Bool) -> Bool {
++        return self.isEnabled && isOwnMessage && canEdit()
++    }
++}
+diff --git a/submodules/TelegramUI/Components/ChatTitleView/Sources/CenteredChatHeaderSettings.swift b/submodules/TelegramUI/Components/ChatTitleView/Sources/CenteredChatHeaderSettings.swift
+new file mode 100644
+index 00000000..a89d35c1
+--- /dev/null
++++ b/submodules/TelegramUI/Components/ChatTitleView/Sources/CenteredChatHeaderSettings.swift
+@@ -0,0 +1,48 @@
++import Foundation
++import SwiftSignalKit
++
++public enum CenteredChatHeaderSettings {
++    private static let key = "ChatAppearance.CenteredPersonalChatHeader"
++    private static let updates = ValuePromise<Bool>(isEnabled, ignoreRepeated: true)
++
++    public static var isEnabled: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setEnabled(_ enabled: Bool) {
++        UserDefaults.standard.set(enabled, forKey: self.key)
++        self.updates.set(enabled)
++    }
++}
++
++public enum CenteredChatHeaderLayout {
++    public static let additionalHeight: CGFloat = 53.0
++    static let avatarSize: CGFloat = 60.0
++    static let titleHeight: CGFloat = 32.0
++    private static let avatarTop: CGFloat = 3.0
++    private static let titleOverlap: CGFloat = 6.0
++
++    static var minimumHeight: CGFloat {
++        return self.titleTop + self.titleHeight
++    }
++
++    private static var titleTop: CGFloat {
++        return self.avatarTop + self.avatarSize - self.titleOverlap
++    }
++
++    public static func supports(_ size: CGSize) -> Bool {
++        return size.width >= 320.0 && size.height > size.width
++    }
++
++    static func avatarFrame(width: CGFloat) -> CGRect {
++        return CGRect(x: (width - self.avatarSize) * 0.5, y: self.avatarTop, width: self.avatarSize, height: self.avatarSize)
++    }
++
++    static func titleFrame(size: CGSize, width: CGFloat) -> CGRect {
++        return CGRect(x: (width - size.width) * 0.5, y: self.titleTop, width: size.width, height: size.height)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/ChatTitleView/Sources/ChatTitleComponent.swift b/submodules/TelegramUI/Components/ChatTitleView/Sources/ChatTitleComponent.swift
+index 06881111..4f80494d 100644
+--- a/submodules/TelegramUI/Components/ChatTitleView/Sources/ChatTitleComponent.swift
++++ b/submodules/TelegramUI/Components/ChatTitleView/Sources/ChatTitleComponent.swift
+@@ -88,7 +88,7 @@ func makeChatTitleGlassPillContentWrapper(size: CGSize) -> UIView {
+     return ChatTitleGlassPillContentWrapperView(frame: CGRect(origin: CGPoint(), size: size))
+ }
+ 
+-public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTitleView {
++public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTitleView, NavigationBarCenteredExpandedTitleView {
+     private final class ContentData: Equatable {
+         let context: AccountContext
+         let theme: PresentationTheme
+@@ -151,6 +151,22 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
+     
+     private let parentTitleState = ComponentState()
+     private let title = ComponentView<Empty>()
++    private var centeredAvatarPeer: EnginePeer?
++    private var centeredAvatar: AvatarNode?
++    private var centeredAvatarButton: UIButton?
++    private var centeredOnlineDot: UIView?
++    private var centeredTypingDots: UIView?
++
++    public var usesCenteredExpandedLayout: Bool {
++        return self.centeredAvatarPeer != nil
++    }
++
++    @discardableResult
++    public func setCenteredAvatarPeer(_ peer: EnginePeer?) -> Bool {
++        let wasExpanded = self.usesCenteredExpandedLayout
++        self.centeredAvatarPeer = peer
++        return wasExpanded != self.usesCenteredExpandedLayout
++    }
+     
+     private var contentData: ContentData?
+     private var activities: ChatTitleComponent.Activities?
+@@ -176,7 +192,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
+     /// The header's glass pill: in a navigation transition it is the bar's second right platter, which the transition
+     /// draws (showing what it shows, lent live) while this view hides it.
+     public var glassPillFrame: CGRect? {
+-        guard let titleView = self.title.view as? ChatTitleComponent.View, let frame = titleView.glassPillFrame else {
++        guard !self.usesCenteredExpandedLayout, let titleView = self.title.view as? ChatTitleComponent.View, let frame = titleView.glassPillFrame else {
+             return nil
+         }
+         return titleView.convert(frame, to: self)
+@@ -277,7 +293,10 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
+         let transition = ComponentTransition(transition)
+         
+         if let contentData = self.contentData {
++            let avatarPeer = self.centeredAvatarPeer
++            let isExpanded = avatarPeer != nil && availableSize.height >= CenteredChatHeaderLayout.minimumHeight
+             let displayBackground: Bool = true
++            let titleAvailableSize = CGSize(width: availableSize.width, height: isExpanded ? CenteredChatHeaderLayout.titleHeight : availableSize.height)
+             
+             let titleSize = self.title.update(
+                 transition: transition,
+@@ -289,6 +308,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
+                     dateTimeFormat: contentData.dateTimeFormat,
+                     nameDisplayOrder: contentData.nameDisplayOrder,
+                     displayBackground: displayBackground,
++                    compactProfileTitle: isExpanded,
+                     content: contentData.content,
+                     labelsWithoutGlass: contentData.labelsWithoutGlass,
+                     leadingIcon: contentData.leadingIcon,
+@@ -309,7 +329,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
+                     }
+                 )),
+                 environment: {},
+-                containerSize: availableSize
++                containerSize: titleAvailableSize
+             )
+             if let titleView = self.title.view {
+                 if titleView.superview == nil {
+@@ -325,13 +345,115 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
+                     self.addSubview(titleView)
+                 }
+                 (titleView as? ChatTitleComponent.View)?.isGlassPillDetached = self.isGlassPillDetached
++                if isExpanded, let avatarPeer {
++                    let width = min(availableSize.width, max(titleSize.width, CenteredChatHeaderLayout.avatarSize))
++                    transition.setFrame(view: titleView, frame: CenteredChatHeaderLayout.titleFrame(size: titleSize, width: width))
++                    let compactTitle = titleView as? ChatTitleComponent.View
++                    self.updateCenteredAvatar(peer: avatarPeer, content: contentData, width: width, isOnline: compactTitle?.showsCompactOnlineDot == true, isTyping: compactTitle?.showsCompactTypingDots == true, transition: transition)
++                    return CGSize(width: width, height: availableSize.height)
++                }
+                 transition.setFrame(view: titleView, frame: CGRect(origin: CGPoint(), size: titleSize))
+             }
++            self.centeredAvatarButton?.removeFromSuperview()
++            self.centeredAvatarButton = nil
++            self.centeredAvatar = nil
++            self.centeredOnlineDot = nil
++            self.centeredTypingDots = nil
+             return titleSize
+         } else {
+             return availableSize
+         }
+     }
++
++    private func updateCenteredAvatar(peer: EnginePeer, content: ContentData, width: CGFloat, isOnline: Bool, isTyping: Bool, transition: ComponentTransition) {
++        let button: UIButton
++        let avatar: AvatarNode
++        if let currentButton = self.centeredAvatarButton, let currentAvatar = self.centeredAvatar {
++            button = currentButton
++            avatar = currentAvatar
++        } else {
++            button = UIButton(type: .custom)
++            button.addTarget(self, action: #selector(self.openCenteredProfile), for: .touchUpInside)
++            avatar = AvatarNode(font: avatarPlaceholderFont(size: 26.0))
++            avatar.isUserInteractionEnabled = false
++            avatar.view.isAccessibilityElement = false
++            button.addSubview(avatar.view)
++            if let titleView = self.title.view {
++                self.insertSubview(button, belowSubview: titleView)
++            } else {
++                self.addSubview(button)
++            }
++            self.centeredAvatarButton = button
++            self.centeredAvatar = avatar
++        }
++        let frame = CenteredChatHeaderLayout.avatarFrame(width: width)
++        button.accessibilityLabel = content.strings.Conversation_ContextMenuOpenProfile
++        transition.setFrame(view: button, frame: frame)
++        avatar.frame = CGRect(origin: .zero, size: frame.size)
++        avatar.setPeer(context: content.context, theme: content.theme, peer: peer, displayDimensions: frame.size)
++
++        if isOnline && !isTyping {
++            let dot: UIView
++            if let currentDot = self.centeredOnlineDot {
++                dot = currentDot
++            } else {
++                dot = UIView()
++                dot.isUserInteractionEnabled = false
++                dot.layer.cornerRadius = 7.0
++                dot.layer.borderWidth = 2.0
++                dot.backgroundColor = .systemGreen
++                button.addSubview(dot)
++                self.centeredOnlineDot = dot
++            }
++            dot.layer.borderColor = content.theme.list.itemBlocksBackgroundColor.cgColor
++            transition.setFrame(view: dot, frame: CGRect(x: frame.width - 14.0, y: frame.height - 16.0, width: 14.0, height: 14.0))
++        } else {
++            self.centeredOnlineDot?.removeFromSuperview()
++            self.centeredOnlineDot = nil
++        }
++
++        if isTyping {
++            let indicator: UIView
++            if let current = self.centeredTypingDots {
++                indicator = current
++            } else {
++                indicator = UIView()
++                indicator.isUserInteractionEnabled = false
++                indicator.layer.cornerRadius = 7.0
++                for index in 0..<3 {
++                    let dot = CALayer()
++                    dot.cornerRadius = 1.5
++                    dot.frame = CGRect(x: 4.0 + CGFloat(index) * 6.0, y: 5.5, width: 3.0, height: 3.0)
++                    indicator.layer.addSublayer(dot)
++                }
++                button.addSubview(indicator)
++                self.centeredTypingDots = indicator
++            }
++            indicator.backgroundColor = content.theme.list.itemBlocksBackgroundColor
++            for (index, dot) in (indicator.layer.sublayers ?? []).enumerated() {
++                dot.backgroundColor = UIColor.systemGreen.cgColor
++                if UIAccessibility.isReduceMotionEnabled {
++                    dot.removeAnimation(forKey: "typing")
++                } else if dot.animation(forKey: "typing") == nil {
++                    let pulse = CAKeyframeAnimation(keyPath: "opacity")
++                    pulse.values = [0.35, 1.0, 0.35, 0.35]
++                    pulse.keyTimes = [0.0, 0.22, 0.44, 1.0]
++                    pulse.duration = 0.95
++                    pulse.beginTime = dot.convertTime(CACurrentMediaTime(), from: nil) + 0.14 * Double(index)
++                    pulse.repeatCount = .infinity
++                    dot.add(pulse, forKey: "typing")
++                }
++            }
++            transition.setFrame(view: indicator, frame: CGRect(x: frame.width - 22.0, y: frame.height - 16.0, width: 23.0, height: 14.0))
++        } else {
++            self.centeredTypingDots?.removeFromSuperview()
++            self.centeredTypingDots = nil
++        }
++    }
++
++    @objc private func openCenteredProfile() {
++        self.tapAction?()
++    }
+ }
+ 
+ 
+@@ -365,6 +487,7 @@ public final class ChatTitleComponent: Component {
+     public let dateTimeFormat: PresentationDateTimeFormat
+     public let nameDisplayOrder: PresentationPersonNameOrder
+     public let displayBackground: Bool
++    public let compactProfileTitle: Bool
+     public let content: ChatTitleContent
+     /// Bubble mode off: a title that is only a label (how many messages are selected, forward options…) is not a
+     /// button, so it stands without the glass a tappable title has.
+@@ -384,6 +507,7 @@ public final class ChatTitleComponent: Component {
+         dateTimeFormat: PresentationDateTimeFormat,
+         nameDisplayOrder: PresentationPersonNameOrder,
+         displayBackground: Bool,
++        compactProfileTitle: Bool = false,
+         content: ChatTitleContent,
+         labelsWithoutGlass: Bool = false,
+         leadingIcon: ChatTitleLeadingIcon? = nil,
+@@ -399,6 +523,7 @@ public final class ChatTitleComponent: Component {
+         self.dateTimeFormat = dateTimeFormat
+         self.nameDisplayOrder = nameDisplayOrder
+         self.displayBackground = displayBackground
++        self.compactProfileTitle = compactProfileTitle
+         self.content = content
+         self.labelsWithoutGlass = labelsWithoutGlass
+         self.leadingIcon = leadingIcon
+@@ -427,7 +552,7 @@ public final class ChatTitleComponent: Component {
+         if lhs.nameDisplayOrder != rhs.nameDisplayOrder {
+             return false
+         }
+-        if lhs.displayBackground != rhs.displayBackground {
++        if lhs.displayBackground != rhs.displayBackground || lhs.compactProfileTitle != rhs.compactProfileTitle {
+             return false
+         }
+         if lhs.labelsWithoutGlass != rhs.labelsWithoutGlass {
+@@ -579,6 +704,10 @@ public final class ChatTitleComponent: Component {
+         }
+         private let title = ComponentView<Empty>()
+         private var subtitleNode: ChatTitleActivityNode?
++        private var profileChevron: UIImageView?
++        private var compactPresenceLabel: UILabel?
++        fileprivate var showsCompactOnlineDot = false
++        fileprivate var showsCompactTypingDots = false
+         private var activityMeasureSubtitleNode: ChatTitleActivityNode?
+         private var leftIcon: ComponentView<Empty>?
+         private enum LeftIconKind {
+@@ -672,7 +801,7 @@ public final class ChatTitleComponent: Component {
+             let statusIconsSpacing: CGFloat = 4.0
+             var leftTitleIconSpacing: CGFloat = 3.0
+             let rightTitleIconSpacing: CGFloat = 3.0
+-            let containerSideInset: CGFloat = 14.0
++            let containerSideInset: CGFloat = component.compactProfileTitle ? 12.0 : 14.0
+             
+             let isUpdate = self.component != nil
+             self.component = component
+@@ -1448,7 +1577,10 @@ public final class ChatTitleComponent: Component {
+                 titleRightIconsWidth += statusIconSize.width + statusIconsSpacing
+             }
+             
+-            let maxTitleWidth = availableSize.width - titleLeftIconsWidth - titleRightIconsWidth - containerSideInset * 2.0
++            let chevronWidth: CGFloat = component.compactProfileTitle ? 9.0 : 0.0
++            let chevronSpacing: CGFloat = component.compactProfileTitle ? 5.0 : 0.0
++            titleRightIconsWidth += chevronWidth + chevronSpacing
++            let maxTitleWidth = max(1.0, availableSize.width - titleLeftIconsWidth - titleRightIconsWidth - containerSideInset * 2.0)
+             
+             let titleSize = self.title.update(
+                 transition: transition,
+@@ -1466,8 +1598,9 @@ public final class ChatTitleComponent: Component {
+                 containerSize: CGSize(width: maxTitleWidth, height: 100.0)
+             )
+             
++            subtitleNode.isHidden = component.compactProfileTitle
+             let _ = subtitleNode.transitionToState(state, animation: transition.animation.isImmediate ? .none : .slide)
+-            let subtitleSize = subtitleNode.updateLayout(CGSize(width: availableSize.width - containerSideInset * 2.0, height: 100.0), alignment: .center)
++            let subtitleSize = component.compactProfileTitle ? .zero : subtitleNode.updateLayout(CGSize(width: availableSize.width - containerSideInset * 2.0, height: 100.0), alignment: .center)
+             
+             var minSubtitleWidth: CGFloat?
+             let activityMeasureSubtitleNode: ChatTitleActivityNode
+@@ -1484,15 +1617,69 @@ public final class ChatTitleComponent: Component {
+             
+             var contentSize = titleSize
+             contentSize.width += titleLeftIconsWidth + titleRightIconsWidth
+-            contentSize.width = max(contentSize.width, subtitleSize.width)
+-            if let minSubtitleWidth {
+-                contentSize.width = max(contentSize.width, minSubtitleWidth)
++            if !component.compactProfileTitle {
++                contentSize.width = max(contentSize.width, subtitleSize.width)
++                if let minSubtitleWidth {
++                    contentSize.width = max(contentSize.width, minSubtitleWidth)
++                }
++                contentSize.width = max(min(150.0, availableSize.width - containerSideInset * 2.0), contentSize.width)
+             }
+-            contentSize.width = max(min(150.0, availableSize.width - containerSideInset * 2.0), contentSize.width)
+             contentSize.height += subtitleSize.height
+             
+-            let containerSize = CGSize(width: contentSize.width + containerSideInset * 2.0, height: 44.0)
+-            let containerFrame = CGRect(origin: CGPoint(x: 0.0, y: floorToScreenPixels((availableSize.height - containerSize.height) * 0.5)), size: containerSize)
++            let containerWidth = contentSize.width + containerSideInset * 2.0
++            let containerSize = CGSize(
++                width: component.compactProfileTitle ? min(availableSize.width, containerWidth) : containerWidth,
++                height: component.compactProfileTitle ? CenteredChatHeaderLayout.titleHeight : 44.0
++            )
++            var layoutWidth = containerSize.width
++            self.showsCompactOnlineDot = false
++            self.showsCompactTypingDots = false
++            var compactPresence: (label: UILabel, size: CGSize)?
++            if component.compactProfileTitle {
++                if case let .typingText(text, _) = state,
++                   component.activities?.items.contains(where: { $0.activity == .typingText }) == true {
++                    self.showsCompactTypingDots = true
++                    self.accessibilityValue = text.string.isEmpty ? component.strings.Conversation_typing : text.string
++                } else if case .info(_, .online) = state {
++                    self.showsCompactOnlineDot = true
++                } else if let text = state.string, !text.isEmpty {
++                    let label: UILabel
++                    if let current = self.compactPresenceLabel {
++                        label = current
++                    } else {
++                        label = UILabel()
++                        label.isUserInteractionEnabled = false
++                        label.isAccessibilityElement = false
++                        label.textAlignment = .center
++                        label.lineBreakMode = .byTruncatingTail
++                        self.addSubview(label)
++                        self.compactPresenceLabel = label
++                    }
++                    label.font = Font.regular(12.0)
++                    label.textColor = component.theme.chat.inputPanel.panelControlColor.withAlphaComponent(0.74)
++                    label.text = text
++                    let size = label.sizeThatFits(CGSize(width: availableSize.width, height: 18.0))
++                    let width = min(availableSize.width, ceil(size.width) + 2.0)
++                    layoutWidth = max(layoutWidth, width)
++                    compactPresence = (label, CGSize(width: width, height: 16.0))
++                }
++            }
++            if compactPresence == nil {
++                self.compactPresenceLabel?.removeFromSuperview()
++                self.compactPresenceLabel = nil
++            }
++            let containerFrame = CGRect(origin: CGPoint(
++                x: floorToScreenPixels((layoutWidth - containerSize.width) * 0.5),
++                y: floorToScreenPixels((availableSize.height - containerSize.height) * 0.5)
++            ), size: containerSize)
++            if let compactPresence {
++                transition.setFrame(view: compactPresence.label, frame: CGRect(
++                    x: floorToScreenPixels((layoutWidth - compactPresence.size.width) * 0.5),
++                    y: containerFrame.maxY + 3.0,
++                    width: compactPresence.size.width,
++                    height: compactPresence.size.height
++                ))
++            }
+             
+             let titleFrame = CGRect(origin: CGPoint(x: titleLeftIconsWidth + floor((containerFrame.width - titleSize.width - titleLeftIconsWidth - titleRightIconsWidth) * 0.5), y: floor((containerFrame.height - contentSize.height) * 0.5)), size: titleSize)
+             if let titleView = self.title.view {
+@@ -1608,6 +1795,24 @@ public final class ChatTitleComponent: Component {
+                 nextRightIconX += rightTitleIconSpacing + rightIconSize.width
+             }
+             
++            if component.compactProfileTitle {
++                let chevron: UIImageView
++                if let current = self.profileChevron {
++                    chevron = current
++                } else {
++                    chevron = UIImageView(image: UIImage(systemName: "chevron.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.0, weight: .semibold)))
++                    chevron.contentMode = .scaleAspectFit
++                    chevron.isUserInteractionEnabled = false
++                    self.contentContainer.addSubview(chevron)
++                    self.profileChevron = chevron
++                }
++                chevron.tintColor = component.theme.chat.inputPanel.panelControlColor.withAlphaComponent(0.55)
++                transition.setFrame(view: chevron, frame: CGRect(x: nextRightIconX + chevronSpacing, y: titleFrame.midY - 7.0, width: chevronWidth, height: 14.0))
++            } else if let chevron = self.profileChevron {
++                chevron.removeFromSuperview()
++                self.profileChevron = nil
++            }
++
+             if component.displayBackground {
+                 let backgroundView: GlassBackgroundView
+                 if let current = self.backgroundView {
+@@ -1649,7 +1854,8 @@ public final class ChatTitleComponent: Component {
+                 self.contentContainer.layer.cornerRadius = 0.0
+             }
+             
+-            return CGSize(width: containerSize.width, height: availableSize.height)
++            let layoutHeight = compactPresence == nil ? availableSize.height : availableSize.height + 19.0
++            return CGSize(width: layoutWidth, height: layoutHeight)
+         }
+     }
+     
+diff --git a/submodules/TelegramUI/Components/GlassBackgroundComponent/BUILD b/submodules/TelegramUI/Components/GlassBackgroundComponent/BUILD
+index 84263c70..01a7698a 100644
+--- a/submodules/TelegramUI/Components/GlassBackgroundComponent/BUILD
++++ b/submodules/TelegramUI/Components/GlassBackgroundComponent/BUILD
+@@ -12,6 +12,8 @@ swift_library(
+         "-warnings-as-errors",
+     ],
+     deps = [
++        "//submodules/GlassAppearanceSettings",
++        "//submodules/SSignalKit/SwiftSignalKit",
+         "//submodules/Display",
+         "//submodules/ComponentFlow",
+         "//submodules/Components/ComponentDisplayAdapters",
+diff --git a/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift b/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift
+index 5ebf3511..1cd59558 100644
+--- a/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift
++++ b/submodules/TelegramUI/Components/GlassBackgroundComponent/Sources/GlassBackgroundComponent.swift
+@@ -6,6 +6,8 @@ import ComponentDisplayAdapters
+ import UIKitRuntimeUtils
+ import CoreImage
+ import AppBundle
++import GlassAppearanceSettings
++import SwiftSignalKit
+ 
+ private final class ContentContainer: UIView {
+     private let maskContentView: UIView
+@@ -651,6 +653,10 @@ public class GlassBackgroundView: UIView {
+     /// The shape the legacy shadow image was drawn for (the clamped radii for a custom one).
+     private var shadowImageShape: Shape?
+ 
++    private var renderedSize = CGSize.zero
++    private var usesDimmerGlass = false
++    private var appearanceDisposable: Disposable?
++
+     public static var useCustomGlassImpl: Bool = false
+ 
+     /// The backdrop luminance native glass sees (`EffectSettingsContainerView`'s limits, applied to every luma UIKit
+@@ -742,6 +748,21 @@ public class GlassBackgroundView: UIView {
+         if let legacyHighlightContainerView = self.legacyHighlightContainerView {
+             self.addSubview(legacyHighlightContainerView)
+         }
++        self.appearanceDisposable = (GlassAppearanceSettings.dimmerGlassSignal
++        |> deliverOnMainQueue).start(next: { [weak self] value in
++            guard let self, self.usesDimmerGlass != value else {
++                return
++            }
++            self.usesDimmerGlass = value
++            if let params = self.params {
++                self.params = nil
++                self.update(size: self.renderedSize, shape: params.shape, isDark: params.isDark, tintColor: params.tintColor, isInteractive: params.isInteractive, isVisible: params.isVisible, transition: .immediate)
++            }
++        })
++    }
++
++    deinit {
++        self.appearanceDisposable?.dispose()
+     }
+     
+     required public init?(coder: NSCoder) {
+@@ -806,6 +827,7 @@ public class GlassBackgroundView: UIView {
+     }
+ 
+     func update(size: CGSize, shape: Shape, isDark: Bool, tintColor: TintColor, isInteractive: Bool = false, isVisible: Bool = true, transition: ComponentTransition) {
++        self.renderedSize = size
+         
+         if let glassHighlightRecognizer = self.glassHighlightRecognizer {
+             glassHighlightRecognizer.isEnabled = isInteractive
+@@ -948,11 +970,12 @@ public class GlassBackgroundView: UIView {
+                         borderWidthFactor = 1.0
+                     }
+                 }
++                let resolvedFillColor = GlassAppearanceSettings.tint(fillColor, isDark: isDark, dimmed: self.usesDimmerGlass) ?? fillColor
+                 switch shape {
+                 case let .roundedRect(cornerRadius):
+-                    foregroundView.image = GlassBackgroundView.generateLegacyGlassImage(size: CGSize(width: cornerRadius * 2.0, height: cornerRadius * 2.0), inset: shadowInset, borderWidthFactor: borderWidthFactor, isDark: isDark, fillColor: fillColor)
++                    foregroundView.image = GlassBackgroundView.generateLegacyGlassImage(size: CGSize(width: cornerRadius * 2.0, height: cornerRadius * 2.0), inset: shadowInset, borderWidthFactor: borderWidthFactor, isDark: isDark, fillColor: resolvedFillColor)
+                 case let .customRoundedRect(cornerRadii):
+-                    foregroundView.image = GlassBackgroundView.generateLegacyGlassImage(cornerRadii: GlassBackgroundView.clampedCornerRadii(size: size, cornerRadii: cornerRadii), inset: shadowInset, borderWidthFactor: borderWidthFactor, isDark: isDark, fillColor: fillColor)
++                    foregroundView.image = GlassBackgroundView.generateLegacyGlassImage(cornerRadii: GlassBackgroundView.clampedCornerRadii(size: size, cornerRadii: cornerRadii), inset: shadowInset, borderWidthFactor: borderWidthFactor, isDark: isDark, fillColor: resolvedFillColor)
+                 }
+                 #if DEBUG
+                 //foregroundView.image = nil
+@@ -966,7 +989,7 @@ public class GlassBackgroundView: UIView {
+                         if isVisible {
+                             let nativeTint = tintColor.nativeEffect(isDark: isDark)
+                             let glassEffectValue = UIGlassEffect(style: nativeTint.isClear ? .clear : .regular)
+-                            glassEffectValue.tintColor = nativeTint.color
++                            glassEffectValue.tintColor = GlassAppearanceSettings.tint(nativeTint.color, isDark: isDark, dimmed: self.usesDimmerGlass)
+                             glassEffectValue.isInteractive = isInteractive
+                             glassEffect = glassEffectValue
+                         }
+diff --git a/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift b/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift
+index bd153869..b565fffc 100644
+--- a/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift
++++ b/submodules/TelegramUI/Components/NavigationBarNode/Sources/NavigationBarNode.swift
+@@ -572,6 +572,13 @@ public final class NavigationBarNode: ASDisplayNode, NavigationBar, NavigationBa
+             if titleView.frame.isEmpty {
+                 titleViewTransition = .immediate
+             }
++            if layout.additionalContentHeight > 0.0, let expandedTitleView = titleView as? NavigationBarCenteredExpandedTitleView, expandedTitleView.usesCenteredExpandedLayout {
++                let symmetricInset = max(leftTitleInset, rightTitleInset)
++                let titleSize = expandedTitleView.updateLayout(availableSize: CGSize(width: max(1.0, size.width - symmetricInset * 2.0), height: nominalHeight + layout.additionalContentHeight), transition: titleViewTransition)
++                let titleFrame = CGRect(x: floorToScreenPixels((size.width - titleSize.width) * 0.5), y: contentVerticalOrigin, width: titleSize.width, height: titleSize.height)
++                titleViewTransition.updateFrame(view: titleView, frame: titleFrame)
++                return
++            }
+             let titleSize = titleView.updateLayout(availableSize: CGSize(width: max(0.0, size.width - leftTitleInset - rightTitleInset), height: nominalHeight), transition: titleViewTransition)
+             let titleX = navigationBarTitleViewOriginX(width: size.width, leftInset: layout.leftInset, rightInset: layout.rightInset, leftTitleInset: leftTitleInset, rightTitleInset: rightTitleInset, titleWidth: titleSize.width)
+             let titleFrame = CGRect(origin: CGPoint(x: titleX, y: contentVerticalOrigin + floorToScreenPixels((nominalHeight - titleSize.height) / 2.0)), size: titleSize)
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/BUILD b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/BUILD
+index bb641926..64420f49 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/BUILD
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/BUILD
+@@ -16,6 +16,7 @@ swift_library(
+         "//submodules/PeerPresenceStatusManager",
+         "//submodules/TelegramStringFormatting",
+         "//submodules/TelegramPresentationData",
++        "//submodules/TextFormat:TextFormat",
+         "//submodules/PeerAvatarGalleryUI",
+         "//submodules/TelegramUIPreferences",
+         "//submodules/TelegramNotices",
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
+index 31b6b81c..383761f8 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
+@@ -6,6 +6,7 @@ import AccountContext
+ import PeerPresenceStatusManager
+ import TelegramStringFormatting
+ import TelegramPresentationData
++import TextFormat
+ import PeerAvatarGalleryUI
+ import TelegramUIPreferences
+ import TelegramNotices
+@@ -1259,7 +1260,18 @@ public func peerInfoScreenData(
+                     let data = manager.with { manager -> PeerInfoStatusData? in
+                         if let presence = manager.currentValue {
+                             let timestamp = CFAbsoluteTimeGetCurrent() + NSTimeIntervalSince1970
+-                            let (text, isActivity) = stringAndActivityForUserPresence(strings: strings, dateTimeFormat: dateTimeFormat, presence: EnginePeer.Presence(presence), relativeTo: Int32(timestamp), expanded: true)
++                            let (relativeText, isActivity) = stringAndActivityForUserPresence(strings: strings, dateTimeFormat: dateTimeFormat, presence: EnginePeer.Presence(presence), relativeTo: Int32(timestamp), expanded: true)
++                            var text = relativeText
++                            if ProfileLastSeenSettings.showsSeconds, !isActivity,
++                               case let .present(lastSeen) = presence.status,
++                               lastSeen > 0, lastSeen < Int32(timestamp) {
++                                var time = time_t(lastSeen)
++                                var localTime = tm()
++                                if localtime_r(&time, &localTime) != nil {
++                                    let clock = stringForShortTimestamp(hours: localTime.tm_hour, minutes: localTime.tm_min, seconds: localTime.tm_sec, dateTimeFormat: dateTimeFormat, formatAsPlainText: true)
++                                    text += " · " + clock
++                                }
++                            }
+                             var isHiddenStatus = false
+                             switch presence.status {
+                             case .recently(let isHidden), .lastWeek(let isHidden), .lastMonth(let isHidden):
+@@ -1274,7 +1286,7 @@ public func peerInfoScreenData(
+                     }
+                     subscriber.putNext(data)
+                 }
+-                let disposable = (context.account.viewTracker.peerView(userPeerId, updateData: false)
++                let statusInput = (context.account.viewTracker.peerView(userPeerId, updateData: false)
+                 |> map { view -> StatusInputData in
+                     guard let user = view.peers[userPeerId] as? TelegramUser else {
+                         return .none
+@@ -1296,7 +1308,8 @@ public func peerInfoScreenData(
+                     }
+                     return .presence(presence)
+                 }
+-                |> distinctUntilChanged).start(next: { inputData in
++                |> distinctUntilChanged)
++                let disposable = combineLatest(queue: .mainQueue(), statusInput, ProfileLastSeenSettings.signal).start(next: { inputData, _ in
+                     switch inputData {
+                     case let .bot(subscriberCount):
+                         if let subscriberCount, subscriberCount > 0 {
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD
-index 422acfb1..93d00bdf 100644
+index 422acfb1..dd0d5737 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/BUILD
-@@ -112,6 +112,8 @@ swift_library(
-         "//submodules/TelegramUI/Components/Stories/StoryContainerScreen",
-         "//submodules/SSignalKit/SSignalKit",
-         "//submodules/SSignalKit/SwiftSignalKit",
-+        "//submodules/VoiceMessagePlaybackSettings",
-+        "//submodules/DraftCharacterCounter",
-         "//submodules/TelegramBaseController",
-         "//submodules/TelegramCallsUI",
-         "//submodules/TelegramCore",
-diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/LendicGramSettingsController.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/LendicGramSettingsController.swift
-new file mode 100644
-index 00000000..20d5323a
---- /dev/null
-+++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/LendicGramSettingsController.swift
-@@ -0,0 +1,84 @@
-+import AccountContext
-+import Display
-+import DraftCharacterCounter
-+import ItemListUI
-+import SwiftSignalKit
-+import TelegramPresentationData
-+import VoiceMessagePlaybackSettings
-+
-+private struct LendicGramSettingsEntry: ItemListNodeEntry {
-+    enum Option: Int32 {
-+        case timestampSeconds
-+        case exactViewCounts
-+        case stopAfterVoiceMessage
-+        case draftCharacterCounter
-+
-+        func title(inRussian: Bool) -> String {
-+            switch self {
-+            case .timestampSeconds:
-+                return inRussian ? "Показывать секунды во времени сообщений" : "Show Seconds in Message Timestamps"
-+            case .exactViewCounts:
-+                return inRussian ? "Показывать точное число просмотров" : "Show Exact View Counts"
-+            case .stopAfterVoiceMessage:
-+                return inRussian ? "Не включать следующее голосовое" : "Do Not Auto-Play the Next Voice Message"
-+            case .draftCharacterCounter:
-+                return inRussian ? "Считать символы при наборе" : "Count Characters While Typing"
-+            }
-+        }
-+
-+        func update(_ value: Bool) {
-+            switch self {
-+            case .timestampSeconds:
-+                MessageTimestampSettings.setShowSeconds(value)
-+            case .exactViewCounts:
-+                MessageViewCountSettings.setShowExactCount(value)
-+            case .stopAfterVoiceMessage:
-+                VoiceMessagePlaybackSettings.setStopsAfterVoiceMessage(value)
-+            case .draftCharacterCounter:
-+                DraftCharacterCounterSettings.setEnabled(value)
-+            }
-+        }
-+    }
-+
-+    let option: Option
-+    let title: String
-+    let value: Bool
-+
-+    var stableId: Int32 { return self.option.rawValue }
-+    var section: ItemListSectionId { return 0 }
-+
-+    static func < (lhs: Self, rhs: Self) -> Bool {
-+        return lhs.stableId < rhs.stableId
-+    }
-+
-+    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
-+        return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.title, value: self.value, maximumNumberOfLines: 2, sectionId: self.section, style: .blocks, updated: self.option.update)
-+    }
-+}
-+
-+func lendicGramSettingsController(context: AccountContext) -> ViewController {
-+    let state = combineLatest(
-+        context.sharedContext.presentationData,
-+        MessageTimestampSettings.signal,
-+        MessageViewCountSettings.signal,
-+        VoiceMessagePlaybackSettings.signal,
-+        DraftCharacterCounterSettings.signal
-+    )
-+    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount -> (ItemListControllerState, (ItemListNodeState, Any)) in
-+        let inRussian = presentation.strings.baseLanguageCode == "ru"
-+        let presentationData = ItemListPresentationData(presentation)
-+        let options: [(LendicGramSettingsEntry.Option, Bool)] = [
-+            (.timestampSeconds, showsSeconds),
-+            (.exactViewCounts, showsExactCounts),
-+            (.stopAfterVoiceMessage, stopsAfterVoiceMessage),
-+            (.draftCharacterCounter, showsDraftCount)
-+        ]
-+        let entries = options.map { option, value in
-+            return LendicGramSettingsEntry(option: option, title: option.title(inRussian: inRussian), value: value)
-+        }
-+        let controllerState = ItemListControllerState(presentationData: presentationData, title: .text("LendicGram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentation.strings.Common_Back))
-+        let listState = ItemListNodeState(presentationData: presentationData, entries: entries, style: .blocks, animateChanges: false)
-+        return (controllerState, (listState, ()))
-+    }
-+    return ItemListController(context: context, state: state)
-+}
+@@ -62,6 +62,7 @@ swift_library(
+         "//submodules/ItemListPeerActionItem",
+         "//submodules/ItemListPeerItem",
+         "//submodules/ItemListUI",
++        "//submodules/TelegramUI/Components/Settings/LendicGramSettings",
+         "//submodules/LegacyComponents",
+         "//submodules/LegacyMediaPickerUI",
+         "//submodules/LegacyUI",
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
 index 939eafa5..25a03b27 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
@@ -24361,10 +25906,18 @@ index 939eafa5..25a03b27 100644
      case edit
      case proxy
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
-index fc2a50f5..eb59af5b 100644
+index fc2a50f5..6c8591c7 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
-@@ -154,6 +154,8 @@ extension PeerInfoScreenNode {
+@@ -5,6 +5,7 @@ import AccountContext
+ import SwiftSignalKit
+ import TelegramCore
+ import SettingsUI
++import LendicGramSettings
+ import PeerInfoStoryGridScreen
+ import CallListUI
+ import ContactListUI
+@@ -154,6 +155,8 @@ extension PeerInfoScreenNode {
              push(controller)
          case .dataAndStorage:
              push(dataAndStorageController(context: self.context))
@@ -24388,6 +25941,332 @@ index db6637da..7fd6dcfb 100644
      items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 3, text: presentationData.strings.Settings_Appearance, icon: PresentationResourcesSettings.appearance, action: {
          interaction.openSettings(.appearance)
      }))
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD
+index 1028a870..7c0c49cb 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/BUILD
+@@ -113,6 +113,7 @@ swift_library(
+         "//submodules/TelegramCallsUI",
+         "//submodules/ItemListPeerItem",
+         "//submodules/ItemListUI",
++        "//submodules/TelegramUI/Components/Settings/LendicGramSettings",
+         "//submodules/PhoneNumberFormat",
+         "//submodules/PremiumUI",
+         "//submodules/PresentationDataUtils",
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsActions.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsActions.swift
+index da76cf78..30d44a25 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsActions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsActions.swift
+@@ -6,6 +6,7 @@ import TelegramCore
+ import TelegramPresentationData
+ import AccountContext
+ import SettingsUI
++import LendicGramSettings
+ import PeerInfoStoryGridScreen
+ import CallListUI
+ import ContactListUI
+@@ -39,6 +40,7 @@ enum SettingsDestination {
+     case passwordSetup
+     case dataAndStorage
+     case appearance
++    case lendicGram
+     case language
+     case premium
+     case premiumGift
+@@ -210,6 +212,8 @@ extension SettingsScreen {
+             self.trimPush(dataAndStorageController(context: context))
+         case .appearance:
+             self.trimPush(themeSettingsController(context: context))
++        case .lendicGram:
++            self.trimPush(lendicGramSettingsController(context: context))
+         case .language:
+             self.trimPush(LocalizationListController(context: context))
+         case .premium:
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
+index d1f97fdc..b34aa90b 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
+@@ -214,6 +214,8 @@ enum SettingsRowBuilder {
+                 case .dataAndStorage:
+                     cardRows.append(disclosure("dataAndStorage", icon: PresentationResourcesSettings.dataAndStorage, title: strings.Settings_ChatSettings, destination: .dataAndStorage))
+                 case .appearance:
++                    let lendicGramIcon = UIImage(systemName: "slider.horizontal.3")?.withTintColor(theme.list.itemAccentColor, renderingMode: .alwaysOriginal)
++                    cardRows.append(disclosure("lendicGram", icon: lendicGramIcon, title: "LendicGram", destination: .lendicGram))
+                     cardRows.append(disclosure("appearance", icon: PresentationResourcesSettings.appearance, title: strings.Settings_Appearance, destination: .appearance))
+                 case let .powerSaving(isOn):
+                     cardRows.append(disclosure("powerSaving", icon: PresentationResourcesSettings.powerSaving, title: strings.Settings_PowerSaving, value: .text(isOn ? strings.Settings_PowerSavingOn : strings.Settings_PowerSavingOff), destination: .powerSaving))
+diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/BUILD b/submodules/TelegramUI/Components/Settings/LendicGramSettings/BUILD
+new file mode 100644
+index 00000000..446572cf
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/BUILD
+@@ -0,0 +1,23 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "LendicGramSettings",
++    module_name = "LendicGramSettings",
++    srcs = glob(["Sources/**/*.swift"]),
++    deps = [
++        "//submodules/AccountContext",
++        "//submodules/ChatMessageBackground",
++        "//submodules/Display",
++        "//submodules/DraftCharacterCounter",
++        "//submodules/GlassAppearanceSettings",
++        "//submodules/ItemListUI",
++        "//submodules/SSignalKit/SwiftSignalKit",
++        "//submodules/TelegramPresentationData",
++        "//submodules/TabBarUI",
++        "//submodules/TelegramUI/Components/ChatControllerInteraction",
++        "//submodules/TelegramUI/Components/ChatTitleView",
++        "//submodules/TelegramUI/Components/VideoMessageCameraScreen",
++        "//submodules/VoiceMessagePlaybackSettings",
++    ],
++    visibility = ["//visibility:public"],
++)
+diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
+new file mode 100644
+index 00000000..2479357f
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
+@@ -0,0 +1,187 @@
++import AccountContext
++import ChatControllerInteraction
++import ChatMessageBackground
++import ChatTitleView
++import Display
++import DraftCharacterCounter
++import GlassAppearanceSettings
++import ItemListUI
++import SwiftSignalKit
++import TabBarUI
++import TelegramPresentationData
++import VideoMessageCameraScreen
++import VoiceMessagePlaybackSettings
++
++private struct LendicGramSettingsEntry: ItemListNodeEntry {
++    enum Option: Int32 {
++        case timestampSeconds
++        case exactViewCounts
++        case stopAfterVoiceMessage
++        case draftCharacterCounter
++        case doubleTapMessageEdit
++        case startRoundVideoWithRearCamera
++        case preciseProfileLastSeen
++        case lightMessageOutline
++        case dimmerGlass
++        case keepGlassWhenHot
++        case hideContactsTab
++        case centeredChatHeader
++
++        func title(inRussian: Bool) -> String {
++            switch self {
++            case .timestampSeconds:
++                return inRussian ? "Показывать секунды во времени сообщений" : "Show Seconds in Message Timestamps"
++            case .exactViewCounts:
++                return inRussian ? "Показывать точное число просмотров" : "Show Exact View Counts"
++            case .stopAfterVoiceMessage:
++                return inRussian ? "Не включать следующее голосовое" : "Do Not Auto-Play the Next Voice Message"
++            case .draftCharacterCounter:
++                return inRussian ? "Считать символы при наборе" : "Count Characters While Typing"
++            case .doubleTapMessageEdit:
++                return inRussian ? "Править свои сообщения двойным касанием" : "Double-Tap Your Message to Edit"
++            case .startRoundVideoWithRearCamera:
++                return inRussian ? "Записывать кружки с задней камеры" : "Start Video Messages with the Rear Camera"
++            case .preciseProfileLastSeen:
++                return inRussian ? "Показывать точное время последнего визита в профиле" : "Show Exact Last-Seen Time in Profiles"
++            case .lightMessageOutline:
++                return inRussian ? "Светлая обводка сообщений" : "Light Message Outline"
++            case .dimmerGlass:
++                return inRussian ? "Приглушить стекло" : "Dim Glass"
++            case .keepGlassWhenHot:
++                return inRussian ? "Оставлять стекло при нагреве" : "Keep Glass When the Device Is Hot"
++            case .hideContactsTab:
++                return inRussian ? "Скрыть вкладку «Контакты»" : "Hide the Contacts Tab"
++            case .centeredChatHeader:
++                return inRussian ? "Аватар и имя по центру в чатах" : "Center the Avatar and Name in Chats"
++            }
++        }
++
++        func update(_ value: Bool) {
++            switch self {
++            case .timestampSeconds:
++                MessageTimestampSettings.setShowSeconds(value)
++            case .exactViewCounts:
++                MessageViewCountSettings.setShowExactCount(value)
++            case .stopAfterVoiceMessage:
++                VoiceMessagePlaybackSettings.setStopsAfterVoiceMessage(value)
++            case .draftCharacterCounter:
++                DraftCharacterCounterSettings.setEnabled(value)
++            case .doubleTapMessageEdit:
++                DoubleTapMessageEditSettings.setEnabled(value)
++            case .startRoundVideoWithRearCamera:
++                RoundVideoCameraSettings.setPrefersRearCamera(value)
++            case .preciseProfileLastSeen:
++                ProfileLastSeenSettings.setShowsSeconds(value)
++            case .lightMessageOutline:
++                FrostedTextBubbleSettings.setLightOutline(value)
++            case .dimmerGlass:
++                GlassAppearanceSettings.setDimmerGlass(value)
++            case .keepGlassWhenHot:
++                FrostedTextBubbleSettings.setKeepsGlassWhenHot(value)
++            case .hideContactsTab:
++                TabBarContactsVisibilitySettings.setHidden(value)
++            case .centeredChatHeader:
++                CenteredChatHeaderSettings.setEnabled(value)
++            }
++        }
++    }
++
++    enum Content: Equatable {
++        case toggle(Option, Bool)
++        case surface(FrostedTextBubbleMode, inRussian: Bool)
++    }
++
++    let content: Content
++    let title: String
++
++    var stableId: Int32 {
++        switch self.content {
++        case let .toggle(option, _): return option.rawValue
++        case .surface: return 1000
++        }
++    }
++    var section: ItemListSectionId { return 0 }
++
++    static func < (lhs: Self, rhs: Self) -> Bool {
++        return lhs.stableId < rhs.stableId
++    }
++
++    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
++        switch self.content {
++        case let .toggle(option, value):
++            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.title, value: value, maximumNumberOfLines: 2, sectionId: self.section, style: .blocks, updated: option.update)
++        case let .surface(mode, inRussian):
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.title, label: messageSurfaceTitle(mode, inRussian: inRussian), sectionId: self.section, style: .blocks, action: {
++                (arguments as? (String) -> Void)?(self.title)
++            })
++        }
++    }
++}
++
++private func messageSurfaceTitle(_ mode: FrostedTextBubbleMode, inRussian: Bool) -> String {
++    switch mode {
++    case .standard: return inRussian ? "Обычный" : "Standard"
++    case .blur: return inRussian ? "Размытие" : "Blur"
++    case .liquidGlass: return "Liquid Glass"
++    }
++}
++
++public func lendicGramSettingsController(context: AccountContext) -> ViewController {
++    let chooseMessageSurface: (String) -> Void = { title in
++        let presentation = context.sharedContext.currentPresentationData.with { $0 }
++        let inRussian = presentation.strings.baseLanguageCode == "ru"
++        let sheet = ActionSheetController(presentationData: presentation)
++        var choices: [ActionSheetItem] = [ActionSheetTextItem(title: title)]
++        for mode in FrostedTextBubbleMode.allCases {
++            choices.append(ActionSheetButtonItem(title: messageSurfaceTitle(mode, inRussian: inRussian), action: { [weak sheet] in
++                FrostedTextBubbleSettings.setMode(mode)
++                sheet?.dismissAnimated()
++            }))
++        }
++        sheet.setItemGroups([
++            ActionSheetItemGroup(items: choices),
++            ActionSheetItemGroup(items: [ActionSheetButtonItem(title: presentation.strings.Common_Cancel, font: .bold, action: { [weak sheet] in sheet?.dismissAnimated() })])
++        ])
++        context.sharedContext.mainWindow?.present(sheet, on: .root)
++    }
++    let glassSettings = combineLatest(FrostedTextBubbleSettings.signal, FrostedTextBubbleSettings.lightOutlinePreference, GlassAppearanceSettings.dimmerGlassSignal, FrostedTextBubbleSettings.keepsGlassWhenHotSignal)
++    let state = combineLatest(
++        context.sharedContext.presentationData,
++        MessageTimestampSettings.signal,
++        MessageViewCountSettings.signal,
++        VoiceMessagePlaybackSettings.signal,
++        DraftCharacterCounterSettings.signal,
++        DoubleTapMessageEditSettings.signal,
++        RoundVideoCameraSettings.signal,
++        ProfileLastSeenSettings.signal,
++        glassSettings,
++        TabBarContactsVisibilitySettings.signal,
++        CenteredChatHeaderSettings.signal
++    )
++    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, showsExactLastSeen, glassSettings, hidesContactsTab, centeredChatHeader -> (ItemListControllerState, (ItemListNodeState, Any)) in
++        let inRussian = presentation.strings.baseLanguageCode == "ru"
++        let presentationData = ItemListPresentationData(presentation)
++        let options: [(LendicGramSettingsEntry.Option, Bool)] = [
++            (.timestampSeconds, showsSeconds),
++            (.exactViewCounts, showsExactCounts),
++            (.stopAfterVoiceMessage, stopsAfterVoiceMessage),
++            (.draftCharacterCounter, showsDraftCount),
++            (.doubleTapMessageEdit, editsOnDoubleTap),
++            (.startRoundVideoWithRearCamera, startsRoundVideoWithRearCamera),
++            (.preciseProfileLastSeen, showsExactLastSeen),
++            (.lightMessageOutline, glassSettings.1),
++            (.dimmerGlass, glassSettings.2),
++            (.keepGlassWhenHot, glassSettings.3),
++            (.hideContactsTab, hidesContactsTab),
++            (.centeredChatHeader, centeredChatHeader)
++        ]
++        var entries = options.map { option, value in
++            return LendicGramSettingsEntry(content: .toggle(option, value), title: option.title(inRussian: inRussian))
++        }
++        entries.append(LendicGramSettingsEntry(content: .surface(glassSettings.0, inRussian: inRussian), title: inRussian ? "Фон сообщений" : "Message Background"))
++        let controllerState = ItemListControllerState(presentationData: presentationData, title: .text("LendicGram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentation.strings.Common_Back))
++        let listState = ItemListNodeState(presentationData: presentationData, entries: entries, style: .blocks, animateChanges: false)
++        return (controllerState, (listState, chooseMessageSurface))
++    }
++    return ItemListController(context: context, state: state)
++}
+diff --git a/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/RoundVideoCameraSettings.swift b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/RoundVideoCameraSettings.swift
+new file mode 100644
+index 00000000..d00c9222
+--- /dev/null
++++ b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/RoundVideoCameraSettings.swift
+@@ -0,0 +1,24 @@
++import Foundation
++import SwiftSignalKit
++
++public enum RoundVideoCameraSettings {
++    private static let key = "MediaCamera.StartRoundVideoWithRearCamera"
++    private static let updates = ValuePromise<Bool>(prefersRearCamera, ignoreRepeated: true)
++
++    public static var prefersRearCamera: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setPrefersRearCamera(_ enabled: Bool) {
++        UserDefaults.standard.set(enabled, forKey: self.key)
++        self.updates.set(enabled)
++    }
++
++    static func usesRearCameraIfAvailable(_ isAvailable: @autoclosure () -> Bool) -> Bool {
++        return self.prefersRearCamera && isAvailable()
++    }
++}
+diff --git a/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift
+index e18edc04..75f5b840 100644
+--- a/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift
++++ b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift
+@@ -1,3 +1,4 @@
++import AVFoundation
+ import Foundation
+ import UIKit
+ import Display
+@@ -1115,7 +1116,9 @@ public class VideoMessageCameraScreen: ViewController {
+             self.previewContainerView.addSubview(self.previewContainerContentView)
+                         
+             let isDualCameraEnabled = cameraImpl.isDualCameraSupported(forRoundVideo: true)
+-            let isFrontPosition = "".isEmpty
++            let isFrontPosition = !RoundVideoCameraSettings.usesRearCameraIfAvailable(
++                AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
++            )
+             
+             self.mainPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: true, roundVideo: true)
+             self.additionalPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: false, roundVideo: true)
 diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
 index 6444271d..c6a2d063 100644
 --- a/submodules/TelegramUI/Sources/AppDelegate.swift
@@ -24424,8 +26303,325 @@ index 6444271d..c6a2d063 100644
              } else {
                  return []
              }
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatBusinessBotPanelVisibility.swift b/submodules/TelegramUI/Sources/Chat/ChatBusinessBotPanelVisibility.swift
+new file mode 100644
+index 00000000..1090b1f0
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/Chat/ChatBusinessBotPanelVisibility.swift
+@@ -0,0 +1,20 @@
++import Foundation
++
++enum ChatBusinessBotPanelVisibility {
++    private static func key(accountId: Int64, peerId: Int64) -> String {
++        return "ChatAppearance.HiddenBusinessBotPanel.\(accountId).\(peerId)"
++    }
++
++    static func isHidden(accountId: Int64, peerId: Int64, defaults: UserDefaults = .standard) -> Bool {
++        return defaults.bool(forKey: self.key(accountId: accountId, peerId: peerId))
++    }
++
++    static func setHidden(_ hidden: Bool, accountId: Int64, peerId: Int64, defaults: UserDefaults = .standard) {
++        let key = self.key(accountId: accountId, peerId: peerId)
++        if hidden {
++            defaults.set(true, forKey: key)
++        } else {
++            defaults.removeObject(forKey: key)
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+index bacb57f8..4860260a 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+@@ -4849,6 +4849,38 @@ extension ChatControllerImpl {
+             self.chatDisplayNode.view.layoutIfNeeded()
+         }
+         self.interfaceInteraction = interfaceInteraction
++        self.controllerInteraction?.editMessageOnDoubleTap = { [weak self] tappedMessage in
++            guard let self, self.isNodeLoaded, DoubleTapMessageEditSettings.isEnabled,
++                  let interfaceInteraction = self.interfaceInteraction,
++                  case .standard(.default) = self.mode,
++                  self.presentationInterfaceState.interfaceState.selectionState == nil,
++                  self.presentationInterfaceState.interfaceState.editMessage == nil,
++                  self.presentationInterfaceState.interfaceState.mediaDraftState == nil,
++                  self.presentationInterfaceState.inputTextPanelState.mediaRecordingState == nil,
++                  let message = self.chatDisplayNode.historyNode.messageInCurrentHistoryView(tappedMessage.id)?._asMessage(),
++                  message.id.peerId == self.chatLocation.peerId,
++                  !message.media.contains(where: { $0 is TelegramMediaAction || $0 is TelegramMediaTodo }) else {
++                return false
++            }
++            switch self.presentationInterfaceState.subject {
++            case nil, .message:
++                break
++            default:
++                return false
++            }
++            guard DoubleTapMessageEditSettings.shouldEdit(
++                isOwnMessage: message.author?.id == self.context.account.peerId,
++                canEdit: canEditMessage(
++                    context: self.context,
++                    limitsConfiguration: self.context.currentLimitsConfiguration.with { EngineConfiguration.Limits($0) },
++                    message: message
++                )
++            ) else {
++                return false
++            }
++            interfaceInteraction.setupEditMessage(message.id, { _ in })
++            return true
++        }
+         
+         if let search = self.focusOnSearchAfterAppearance {
+             self.focusOnSearchAfterAppearance = nil
+diff --git a/submodules/TelegramUI/Sources/Chat/UpdateChatPresentationInterfaceState.swift b/submodules/TelegramUI/Sources/Chat/UpdateChatPresentationInterfaceState.swift
+index ce8fcaf0..70ff0e44 100644
+--- a/submodules/TelegramUI/Sources/Chat/UpdateChatPresentationInterfaceState.swift
++++ b/submodules/TelegramUI/Sources/Chat/UpdateChatPresentationInterfaceState.swift
+@@ -52,9 +52,12 @@ extension ChatControllerImpl {
+             self.secondaryRightNavigationButton = nil
+         }
+ 
+-        // The sidebar button stays outermost, with Saved Messages' search before it.
+         let rightBarButtons: [UIBarButtonItem]
+-        if self.rightNavigationButton?.action == .toggleSideList {
++        if self.usesCenteredChatHeader {
++            self.updateCenteredChatOptionsButton()
++            let otherButton = self.rightNavigationButton?.action == .toggleSideList ? self.rightNavigationButton : self.secondaryRightNavigationButton
++            rightBarButtons = [self.centeredChatOptionsButton, otherButton?.buttonItem].compactMap { $0 }
++        } else if self.rightNavigationButton?.action == .toggleSideList {
+             rightBarButtons = [self.secondaryRightNavigationButton, self.rightNavigationButton].compactMap { $0?.buttonItem }
+         } else {
+             rightBarButtons = [self.rightNavigationButton, self.secondaryRightNavigationButton].compactMap { $0?.buttonItem }
+@@ -523,7 +526,7 @@ func updateChatPresentationInterfaceStateImpl(
+     
+     selfController.tempHideAccessoryPanels = selfController.presentationInterfaceState.search != nil
+     
+-    var forceLayout = false
++    var forceLayout = selfController.updateCenteredChatHeader(state: updatedChatPresentationInterfaceState, layout: selfController.validLayout)
+     
+     if var chatTitleContent = selfController.contentData?.state.chatTitleContent, let chatTitleView = selfController.chatTitleView {
+         // With the side list, the header's right avatar gives way to the list's button, so the title carries the chat's
+@@ -681,7 +684,7 @@ func updateChatPresentationInterfaceStateImpl(
+     if case .standard(.embedded) = selfController.presentationInterfaceState.mode {
+         if selfController.hideTopPanels {
+             selfController.customNavigationPanelNode = nil
+-        } else if let controllerInteraction = selfController.controllerInteraction, let interfaceInteraction = selfController.interfaceInteraction, let titleAccessoryPanelNode = titlePanelForChatPresentationInterfaceState(selfController.presentationInterfaceState, context: selfController.context, currentPanel: selfController.customNavigationPanelNode as? ChatTitleAccessoryPanelNode, controllerInteraction: controllerInteraction, interfaceInteraction: interfaceInteraction, force: true) {
++        } else if let controllerInteraction = selfController.controllerInteraction, let interfaceInteraction = selfController.interfaceInteraction, let titleAccessoryPanelNode = titlePanelForChatPresentationInterfaceState(selfController.presentationInterfaceState, context: selfController.context, currentPanel: selfController.customNavigationPanelNode as? ChatTitleAccessoryPanelNode, controllerInteraction: controllerInteraction, interfaceInteraction: interfaceInteraction, force: true, hidesPinnedMessagePanel: selfController.usesCenteredChatHeader) {
+             selfController.customNavigationPanelNode = titleAccessoryPanelNode as? ChatControllerCustomNavigationPanelNode
+         } else {
+             selfController.customNavigationPanelNode = nil
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 51ea8df4..67b010f8 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -318,6 +318,20 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+     weak var expansionProfileToPush: ViewController?
+     /// The profile an expansion opened: its pop expands back.
+     private weak var expandedProfile: ViewController?
++
++    private var centeredChatHeaderDisposable: Disposable?
++    private lazy var centeredChatMoreButton: MoreHeaderButton = {
++        let button = MoreHeaderButton(color: self.presentationData.theme.rootController.navigationBar.buttonColor)
++        button.addTarget(self, action: #selector(self.openCenteredChatOptions), forControlEvents: .touchUpInside)
++        return button
++    }()
++    lazy var centeredChatOptionsButton: UIBarButtonItem? = UIBarButtonItem(customDisplayNode: self.centeredChatMoreButton)
++
++    func updateCenteredChatOptionsButton() {
++        let theme = self.presentationData.theme
++        self.centeredChatMoreButton.setContent(.more(MoreHeaderButton.optionsCircleImage(color: theme.rootController.navigationBar.buttonColor)))
++        self.centeredChatOptionsButton?.accessibilityLabel = self.presentationData.strings.baseLanguageCode == "ru" ? "Действия чата" : "Chat Actions"
++    }
+     var leftNavigationButton: ChatNavigationButton?
+     var rightNavigationButton: ChatNavigationButton?
+     var secondaryRightNavigationButton: ChatNavigationButton?
+@@ -6066,6 +6080,14 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         }
+         
+         self.chatTitleView = ChatNavigationBarTitleView(frame: CGRect())
++        self.centeredChatHeaderDisposable = (CenteredChatHeaderSettings.signal
++        |> distinctUntilChanged
++        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
++            guard let self, self.isNodeLoaded, let layout = self.validLayout else {
++                return
++            }
++            self.containerLayoutUpdated(layout, transition: .immediate)
++        })
+         
+         self.navigationItem.titleView = self.chatTitleView
+         self.chatTitleView?.longTapAction = { [weak self] in
+@@ -6773,6 +6795,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+ 
+                 let previousTheme = strongSelf.presentationData.theme
+                 let previousStrings = strongSelf.presentationData.strings
++                let previousExactViewCount = strongSelf.presentationData.dateTimeFormat.showsExactMessageViewCount
+                 let previousChatWallpaper = strongSelf.presentationData.chatWallpaper
+ 
+                 // The chat's look: one rule with the profile's chat tabs (`resolveChatLook`), or its host's.
+@@ -6800,7 +6823,8 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+                 
+                 let previousChatTheme = currentChatTheme.swap((chatTheme, useDarkAppearance))
+                 
+-                if isFirstTime || previousTheme != presentationData.theme || previousStrings !== presentationData.strings || presentationData.chatWallpaper != previousChatWallpaper {
++                if isFirstTime || previousTheme != presentationData.theme || previousStrings !== presentationData.strings || presentationData.chatWallpaper != previousChatWallpaper
++                    || previousExactViewCount != presentationData.dateTimeFormat.showsExactMessageViewCount {
+                     strongSelf.themeAndStringsUpdated()
+                     
+                     controllerInteraction.updatedPresentationData = strongSelf.updatedPresentationData
+@@ -6977,6 +7001,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+             timer.invalidate()
+         }
+ 
++        self.centeredChatHeaderDisposable?.dispose()
+         self.historyStateDisposable?.dispose()
+         self.messageIndexDisposable.dispose()
+         self.navigationActionDisposable.dispose()
+@@ -8394,6 +8419,134 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         return canManagePin
+     }
+ 
++    override public var additionalNavigationBarHeight: CGFloat {
++        return self.chatTitleView?.usesCenteredExpandedLayout == true ? CenteredChatHeaderLayout.additionalHeight : 0.0
++    }
++
++    var usesCenteredChatHeader: Bool {
++        return self.chatTitleView?.usesCenteredExpandedLayout == true
++    }
++
++    @discardableResult
++    func updateCenteredChatHeader(state: ChatPresentationInterfaceState, layout: ContainerViewLayout?) -> Bool {
++        var avatarPeer: EnginePeer?
++        if CenteredChatHeaderSettings.isEnabled, let layout, CenteredChatHeaderLayout.supports(layout.size),
++           case .standard(.default) = state.mode,
++           let peerId = state.chatLocation.peerId,
++           peerId != self.context.account.peerId, !peerId.isRepliesOrVerificationCodes,
++           state.search == nil, state.interfaceState.selectionState == nil, !state.isNotAccessible,
++           let peer = state.renderedPeer?.chatMainPeer, peer.id == peerId, !peer.isDeleted {
++            let supportsPeer = peer is TelegramUser || peer is TelegramGroup || peer is TelegramChannel
++            let supportsLocation: Bool
++            switch state.chatLocation {
++            case .peer:
++                supportsLocation = true
++            case .replyThread:
++                supportsLocation = peer is TelegramGroup || peer is TelegramChannel
++            case .customChatContents:
++                supportsLocation = false
++            }
++            if supportsPeer && supportsLocation {
++                switch state.subject {
++                case nil, .message:
++                    avatarPeer = EnginePeer(peer)
++                default:
++                    break
++                }
++            }
++        }
++        return self.chatTitleView?.setCenteredAvatarPeer(avatarPeer) == true
++    }
++
++    var hidesCenteredChatBusinessBotPanel: Bool {
++        guard self.chatTitleView?.usesCenteredExpandedLayout == true, let peerId = self.chatLocation.peerId else {
++            return false
++        }
++        return ChatBusinessBotPanelVisibility.isHidden(accountId: self.context.account.peerId.toInt64(), peerId: peerId.toInt64())
++    }
++
++    private func canCallFromCenteredChat(video: Bool) -> Bool {
++        let state = self.presentationInterfaceState
++        guard self.usesCenteredChatHeader, !state.peerIsBlocked,
++              let user = state.renderedPeer?.chatMainPeer as? TelegramUser, user.botInfo == nil,
++              state.callsAvailable, !state.callsPrivate else {
++            return false
++        }
++        if video {
++            return (self.contentData?.state.peerView?.cachedData as? CachedUserData)?.videoCallsAvailable == true
++        }
++        return true
++    }
++
++    @objc private func openCenteredChatOptions() {
++        guard self.chatTitleView?.usesCenteredExpandedLayout == true, let peerId = self.chatLocation.peerId else {
++            return
++        }
++        let strings = self.presentationData.strings
++        let isRussian = strings.baseLanguageCode == "ru"
++        var items: [ContextMenuItem] = []
++        func appendItem(_ title: String, symbol: String, action: @escaping () -> Void) {
++            items.append(.action(ContextMenuActionItem(text: title, icon: { theme in
++                return generateTintedImage(image: UIImage(systemName: symbol), color: theme.actionSheet.primaryTextColor)
++            }, action: { _, dismiss in
++                dismiss(.dismissWithoutContent)
++                action()
++            })))
++        }
++        if self.canCallFromCenteredChat(video: false) {
++            appendItem(strings.Chat_Context_Phone_TelegramVoiceCall, symbol: "phone") { [weak self] in
++                if let self, self.chatLocation.peerId == peerId, self.canCallFromCenteredChat(video: false) {
++                    self.controllerInteraction?.callPeer(peerId, false)
++                }
++            }
++        }
++        if self.canCallFromCenteredChat(video: true) {
++            appendItem(strings.Chat_Context_Phone_TelegramVideoCall, symbol: "video") { [weak self] in
++                if let self, self.chatLocation.peerId == peerId, self.canCallFromCenteredChat(video: true) {
++                    self.controllerInteraction?.callPeer(peerId, true)
++                }
++            }
++        }
++        if self.presentationInterfaceState.contactStatus?.managingBot != nil, !self.presentationInterfaceState.peerIsBlocked {
++            let hidden = self.hidesCenteredChatBusinessBotPanel
++            let title = hidden
++                ? (isRussian ? "Показать панель бизнес-бота" : "Show Business Bot Panel")
++                : (isRussian ? "Скрыть панель бизнес-бота" : "Hide Business Bot Panel")
++            appendItem(title, symbol: hidden ? "eye" : "eye.slash") { [weak self] in
++                guard let self, self.chatLocation.peerId == peerId, self.presentationInterfaceState.contactStatus?.managingBot != nil else {
++                    return
++                }
++                ChatBusinessBotPanelVisibility.setHidden(!hidden, accountId: self.context.account.peerId.toInt64(), peerId: peerId.toInt64())
++                if let layout = self.validLayout {
++                    self.containerLayoutUpdated(layout, transition: .animated(duration: 0.25, curve: .easeInOut))
++                }
++            }
++        }
++        if self.presentationInterfaceState.pinnedMessage != nil || self.presentationInterfaceState.pinnedMessageId != nil {
++            appendItem(strings.Chat_PinnedListPreview_ShowAllMessages, symbol: "pin") { [weak self] in
++                guard let self, self.chatLocation.peerId == peerId else {
++                    return
++                }
++                self.openPinnedMessages(at: nil)
++            }
++        }
++        if self.rightNavigationButton?.action == .toggleInfoPanel {
++            appendItem(isRussian ? "Действия группы или канала" : "Group or Channel Actions", symbol: "ellipsis.circle") { [weak self] in
++                guard let self else { return }
++                self.moreBarButton.contextAction?(self.centeredChatMoreButton.containerNode, nil)
++            }
++        }
++        appendItem(strings.Conversation_Search, symbol: "magnifyingglass") { [weak self] in
++            self?.interfaceInteraction?.beginMessageSearch(.everything, "")
++        }
++
++        let sourceView = self.centeredChatMoreButton.containerNode.view
++        let anchor: UIView = self.navigationBar?.navigationButtonContextContainer(sourceView: sourceView) ?? sourceView
++        let source = ChatControllerContextReferenceContentSource(controller: self, sourceView: anchor, insets: .zero)
++        let menu = makeContextController(presentationData: self.presentationData, source: .reference(source), items: .single(ContextController.Items(content: .list(items))), recognizer: nil)
++        self.presentInGlobalOverlay(menu)
++    }
++
+     var suspendNavigationBarLayout: Bool = false
+     var suspendedNavigationBarLayout: ContainerViewLayout?
+     var additionalNavigationBarBackgroundHeight: CGFloat = 0.0
+@@ -8442,6 +8595,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+     }
+ 
+     private func chatContainerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
++        if self.updateCenteredChatHeader(state: self.presentationInterfaceState, layout: layout) {
++            self.updateRightNavigationButtons(presentationInterfaceState: self.presentationInterfaceState, transition: transition)
++        }
+         self.suspendNavigationBarLayout = true
+         super.containerLayoutUpdated(layout, transition: transition)
+         
 diff --git a/submodules/TelegramUI/Sources/ChatControllerNode.swift b/submodules/TelegramUI/Sources/ChatControllerNode.swift
-index ea9b3ab6..56303b3b 100644
+index ea9b3ab6..e7ae97cc 100644
 --- a/submodules/TelegramUI/Sources/ChatControllerNode.swift
 +++ b/submodules/TelegramUI/Sources/ChatControllerNode.swift
 @@ -1211,6 +1211,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
@@ -24436,6 +26632,62 @@ index ea9b3ab6..56303b3b 100644
          self.textInputPanelNode?.mediaItemViewFactory = { items, existing in
              // In-place update: reuse the existing container (surviving photo/video cells keep their bound fetch,
              // no re-flash) across add-more / delete-one; else build a fresh one.
+@@ -1970,12 +1971,12 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+         
+         var titleAccessoryPanelNode: ChatTitleAccessoryPanelNode?
+         if !hideTopPanels {
+-            titleAccessoryPanelNode = titlePanelForChatPresentationInterfaceState(self.chatPresentationInterfaceState, context: self.context, currentPanel: self.currentTitleAccessoryPanelNode, controllerInteraction: self.controllerInteraction, interfaceInteraction: self.interfaceInteraction, force: false)
++            titleAccessoryPanelNode = titlePanelForChatPresentationInterfaceState(self.chatPresentationInterfaceState, context: self.context, currentPanel: self.currentTitleAccessoryPanelNode, controllerInteraction: self.controllerInteraction, interfaceInteraction: self.interfaceInteraction, force: false, hidesPinnedMessagePanel: self.controller?.usesCenteredChatHeader == true)
+         }
+         
+         // The container lays panels out in append order (`orderIndex` only takes part in `Panel ==`),
+         // so appending the bot bar before the title accessory panel is what puts it above the pinned bar.
+-        if !hideTopPanels, let managingBotPanelNode = managingBotTitlePanelForChatPresentationInterfaceState(self.chatPresentationInterfaceState, context: self.context, displayedTitlePanel: titleAccessoryPanelNode, currentPanel: self.currentManagingBotTitlePanelNode, interfaceInteraction: self.interfaceInteraction) {
++        if !hideTopPanels, self.controller?.hidesCenteredChatBusinessBotPanel != true, let managingBotPanelNode = managingBotTitlePanelForChatPresentationInterfaceState(self.chatPresentationInterfaceState, context: self.context, displayedTitlePanel: titleAccessoryPanelNode, currentPanel: self.currentManagingBotTitlePanelNode, interfaceInteraction: self.interfaceInteraction) {
+             self.currentManagingBotTitlePanelNode = managingBotPanelNode
+             headerPanels.append(HeaderPanelContainerComponent.Panel(
+                 key: "managingBot",
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+index 8ca5944c..5e72e129 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+@@ -2944,10 +2944,12 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+                 let previousStrings = strongSelf.currentPresentationData.strings
+                 let previousWallpaper = strongSelf.currentPresentationData.theme.wallpaper
+                 let previousAnimatedEmojiScale = strongSelf.currentPresentationData.animatedEmojiScale
++                let previousDateTimeFormat = strongSelf.currentPresentationData.dateTimeFormat
+                 
+                 let animatedEmojiConfig = ChatHistoryAnimatedEmojiConfiguration.with(appConfiguration: appConfiguration)
+                 
+-                if !didSetPresentationData || previousTheme !== presentationData.theme || previousStrings !== presentationData.strings || previousWallpaper != presentationData.chatWallpaper || previousAnimatedEmojiScale != animatedEmojiConfig.scale {
++                if !didSetPresentationData || previousTheme !== presentationData.theme || previousStrings !== presentationData.strings || previousWallpaper != presentationData.chatWallpaper || previousAnimatedEmojiScale != animatedEmojiConfig.scale
++                    || previousDateTimeFormat != presentationData.dateTimeFormat {
+                     didSetPresentationData = true
+                     
+                     let themeData = ChatPresentationThemeData(theme: presentationData.theme, wallpaper: presentationData.chatWallpaper)
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceTitlePanelNodes.swift b/submodules/TelegramUI/Sources/ChatInterfaceTitlePanelNodes.swift
+index 4b7493d1..0fc763fc 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceTitlePanelNodes.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceTitlePanelNodes.swift
+@@ -8,7 +8,7 @@ import ComponentFlow
+ import ChatSideTopicsPanel
+ import LegacyChatHeaderPanelComponent
+ 
+-func titlePanelForChatPresentationInterfaceState(_ chatPresentationInterfaceState: ChatPresentationInterfaceState, context: AccountContext, currentPanel: ChatTitleAccessoryPanelNode?, controllerInteraction: ChatControllerInteraction?, interfaceInteraction: ChatPanelInterfaceInteraction?, force: Bool) -> ChatTitleAccessoryPanelNode? {
++func titlePanelForChatPresentationInterfaceState(_ chatPresentationInterfaceState: ChatPresentationInterfaceState, context: AccountContext, currentPanel: ChatTitleAccessoryPanelNode?, controllerInteraction: ChatControllerInteraction?, interfaceInteraction: ChatPanelInterfaceInteraction?, force: Bool, hidesPinnedMessagePanel: Bool = false) -> ChatTitleAccessoryPanelNode? {
+     if !force, case .standard(.embedded) = chatPresentationInterfaceState.mode {
+         return nil
+     }
+@@ -85,6 +85,9 @@ func titlePanelForChatPresentationInterfaceState(_ chatPresentationInterfaceStat
+         loop: for context in chatPresentationInterfaceState.titlePanelContexts.reversed() {
+             switch context {
+                 case .pinnedMessage:
++                    if hidesPinnedMessagePanel {
++                        continue loop
++                    }
+                     if case .pinnedMessages = chatPresentationInterfaceState.subject {
+                     } else {
+                         if chatPinnedPanelIsVisible(pinnedMessageTopId: chatPresentationInterfaceState.pinnedMessage?.topMessageId, skeletonId: chatPresentationInterfaceState.pinnedMessageSkeletonId, closedPinnedMessageId: chatPresentationInterfaceState.interfaceState.messageActionsState.closedPinnedMessageId, pendingUnpinnedAllMessages: chatPresentationInterfaceState.pendingUnpinnedAllMessages) {
 diff --git a/submodules/TelegramUI/Sources/SharedMediaPlayer.swift b/submodules/TelegramUI/Sources/SharedMediaPlayer.swift
 index fcfa7ce1..62caf93d 100644
 --- a/submodules/TelegramUI/Sources/SharedMediaPlayer.swift
@@ -24481,6 +26733,84 @@ index fcfa7ce1..62caf93d 100644
                                      }
                                  }
                              }
+diff --git a/submodules/TelegramUI/Sources/TelegramRootController.swift b/submodules/TelegramUI/Sources/TelegramRootController.swift
+index 66e74ffe..74aad0e7 100644
+--- a/submodules/TelegramUI/Sources/TelegramRootController.swift
++++ b/submodules/TelegramUI/Sources/TelegramRootController.swift
+@@ -94,6 +94,8 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+     
+     private var applicationInFocusDisposable: Disposable?
+     private var storyUploadEventsDisposable: Disposable?
++    private var contactsTabVisibilityDisposable: Disposable?
++    private var rootTabVisibility = (calls: false, news: false)
+     
+     override public var minimizedContainer: MinimizedContainer? {
+         didSet {
+@@ -125,6 +127,15 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+             }
+         })
+         
++        self.contactsTabVisibilityDisposable = (TabBarContactsVisibilitySettings.signal
++        |> distinctUntilChanged
++        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
++            guard let self, self.rootTabController != nil else {
++                return
++            }
++            self.updateRootControllers(showCallsTab: self.rootTabVisibility.calls, showNewsTab: self.rootTabVisibility.news)
++        })
++
+         if context.sharedContext.applicationBindings.isMainApp {
+             self.applicationInFocusDisposable = (context.sharedContext.applicationBindings.applicationIsActive
+             |> distinctUntilChanged
+@@ -152,6 +163,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+         self.presentationDataDisposable?.dispose()
+         self.applicationInFocusDisposable?.dispose()
+         self.storyUploadEventsDisposable?.dispose()
++        self.contactsTabVisibilityDisposable?.dispose()
+     }
+     
+     public func getContactsController() -> ViewController? {
+@@ -204,6 +216,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+     }
+     
+     public func addRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
++        self.rootTabVisibility = (showCallsTab, showNewsTab)
+         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)
+         tabBarController.navigationPresentation = .master
+         // The server's killswitch for swipes between tabs: any value turns them off, from the next swipe on.
+@@ -228,7 +241,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+         contactsController.switchToChatsController = {  [weak self] in
+             self?.openChatsController(activateSearch: false)
+         }
+-        if !showNewsTab {
++        if !showNewsTab && !TabBarContactsVisibilitySettings.isHidden {
+             controllers.append(contactsController)
+         }
+         
+@@ -282,11 +295,12 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+     }
+         
+     public func updateRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
++        self.rootTabVisibility = (showCallsTab, showNewsTab)
+         guard let rootTabController = self.rootTabController as? TabBarControllerImpl else {
+             return
+         }
+         var controllers: [ViewController] = []
+-        if !showNewsTab {
++        if !showNewsTab && !TabBarContactsVisibilitySettings.isHidden {
+             controllers.append(self.contactsController!)
+         }
+         if showCallsTab {
+@@ -301,6 +315,9 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
+         // A removed selected tab would otherwise fall back to index 0 (Contacts): select Chats instead.
+         var selectedIndex: Int?
+         if let currentController = rootTabController.currentController, !controllers.contains(where: { $0 === currentController }) {
++            if let contactsController = self.contactsController, currentController === contactsController {
++                contactsController.tabBarDeactivateSearch()
++            }
+             selectedIndex = controllers.firstIndex(where: { $0 === self.chatListController })
+         }
+         rootTabController.setControllers(controllers, selectedIndex: selectedIndex)
 diff --git a/submodules/VoiceMessagePlaybackSettings/BUILD b/submodules/VoiceMessagePlaybackSettings/BUILD
 new file mode 100644
 index 00000000..7f8334b5

@@ -3,7 +3,7 @@ run-name: iPhone arm64 build (${{ inputs.target || 'lendicgram' }})
 on:
   push:
     branches: [main]
-    paths: [.github/workflows/ios-build.yml, lendicgram-13.5-initial-port.patch]
+    paths: [.github/workflows/ios-build.yml, "lendicgram-*-initial-port.patch"]
   workflow_dispatch:
     inputs:
       target:
@@ -19,28 +19,34 @@ jobs:
     timeout-minutes: 180
     env:
       BUILD_TARGET: ${{ inputs.target || 'lendicgram' }}
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      UPSTREAM_TAG: release-13.5
+      UPSTREAM_COMMIT: 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify Apple Silicon and toolchain
+      - name: Checkout the pinned Telegram release
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "$UPSTREAM_TAG" https://github.com/TelegramMessenger/Telegram-iOS.git source
+          test "$(git -C source rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+          git -C source submodule update --init --recursive --depth=1 --jobs=8
+          if [ "$BUILD_TARGET" = lendicgram ]; then
+            git -C source apply --check "$GITHUB_WORKSPACE/lendicgram-${UPSTREAM_TAG#release-}-initial-port.patch"
+            git -C source apply "$GITHUB_WORKSPACE/lendicgram-${UPSTREAM_TAG#release-}-initial-port.patch"
+          fi
+      - name: Select this Telegram release's toolchain
+        working-directory: source
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
+          read -r app_version xcode_version bazel_version < <(python3 -c 'import json; v=json.load(open("versions.json")); print(v["app"], v["xcode"], v["bazel"].split(":")[0])')
+          test -d "/Applications/Xcode_$xcode_version.app/Contents/Developer"
+          export DEVELOPER_DIR="/Applications/Xcode_$xcode_version.app/Contents/Developer"
           xcodebuild -version
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.1
+          xcrun --sdk iphoneos --show-sdk-version
+          printf 'APP_VERSION=%s\nBAZEL_VERSION=%s\nDEVELOPER_DIR=%s\n' "$app_version" "$bazel_version" "$DEVELOPER_DIR" >> "$GITHUB_ENV"
           df -h .
-      - name: Checkout Telegram iOS 13.5
-        run: |
-          set -euo pipefail
-          git clone --depth=1 --branch release-13.5 https://github.com/TelegramMessenger/Telegram-iOS.git source
-          git -C source rev-parse HEAD | grep -Fx 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
-          git -C source submodule update --init --recursive --depth=1 --jobs=8
-          if [ "$BUILD_TARGET" = lendicgram ]; then
-            git -C source apply --check "$GITHUB_WORKSPACE/lendicgram-13.5-initial-port.patch"
-            git -C source apply "$GITHUB_WORKSPACE/lendicgram-13.5-initial-port.patch"
-          fi
       - name: Honor the unsigned build flag when collecting bundles
         working-directory: source
         run: |
@@ -59,8 +65,7 @@ jobs:
         working-directory: source
         run: |
           set -euo pipefail
-          bazel_version=$(python3 -c 'import json; print(json.load(open("versions.json"))["bazel"].split(":")[0])')
-          test "$bazel_version" = 9.2.0
+          bazel_version="$BAZEL_VERSION"
           bazel_binary="$RUNNER_TEMP/bazel-$bazel_version"
           curl --retry 3 -fsSL "https://releases.bazel.build/$bazel_version/release/bazel-$bazel_version-darwin-arm64" -o "$bazel_binary"
           curl --retry 3 -fsSL "https://releases.bazel.build/$bazel_version/release/bazel-$bazel_version-darwin-arm64.sha256" -o "$bazel_binary.sha256"
@@ -77,7 +82,7 @@ jobs:
           "$bazel_binary" --output_user_root="$RUNNER_TEMP/telegram-bazel" build //Telegram:Telegram --//Telegram:disableProvisioningProfiles --features=disable_legacy_signing --ios_multi_cpus=arm64 --watchos_cpus=arm64_32 --jobs=3 --compilation_mode=dbg --verbose_failures
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           ditto -x -k bazel-bin/Telegram/Telegram.ipa "$RUNNER_TEMP/ipa"
-          python3 - "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/artifacts/$BUILD_TARGET-13.5-unsigned-iphone-arm64.ipa" <<'PY'
+          python3 - "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/artifacts/$BUILD_TARGET-$APP_VERSION-unsigned-iphone-arm64.ipa" <<'PY'
           import pathlib, plistlib, subprocess, sys, zipfile
           payload = pathlib.Path(sys.argv[1])
           destination = pathlib.Path(sys.argv[2])
