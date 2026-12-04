@@ -26611,6 +26611,28 @@ index 00000000..e08b9771
 +        self.updates.set(value)
 +    }
 +}
+diff --git a/submodules/TelegramStringFormatting/Sources/PresenceStrings.swift b/submodules/TelegramStringFormatting/Sources/PresenceStrings.swift
+index 9dffeb1f..5fb5c9ae 100644
+--- a/submodules/TelegramStringFormatting/Sources/PresenceStrings.swift
++++ b/submodules/TelegramStringFormatting/Sources/PresenceStrings.swift
+@@ -367,7 +367,7 @@ public func relativeUserPresenceStatus(_ presence: EnginePeer.Presence, relative
+     }
+ }
+ 
+-public func stringForRelativeTimestamp(strings: PresentationStrings, relativeTimestamp: Int32, relativeTo timestamp: Int32, dateTimeFormat: PresentationDateTimeFormat) -> String {
++public func stringForRelativeTimestamp(strings: PresentationStrings, relativeTimestamp: Int32, relativeTo timestamp: Int32, dateTimeFormat: PresentationDateTimeFormat, withSeconds: Bool = false) -> String {
+     var t: time_t = time_t(relativeTimestamp)
+     var timeinfo: tm = tm()
+     localtime_r(&t, &timeinfo)
+@@ -383,7 +383,7 @@ public func stringForRelativeTimestamp(strings: PresentationStrings, relativeTim
+     let dayDifference = timeinfo.tm_yday - timeinfoNow.tm_yday
+     if dayDifference > -7 {
+         if dayDifference == 0 {
+-            return stringForShortTimestamp(hours: timeinfo.tm_hour, minutes: timeinfo.tm_min, dateTimeFormat: dateTimeFormat)
++            return stringForShortTimestamp(hours: timeinfo.tm_hour, minutes: timeinfo.tm_min, seconds: withSeconds ? timeinfo.tm_sec : nil, dateTimeFormat: dateTimeFormat)
+         } else {
+             return shortStringForDayOfWeek(strings: strings, day: timeinfo.tm_wday)
+         }
 diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
 index ed6f4402..f3e3f16d 100644
 --- a/submodules/TelegramUI/BUILD
@@ -29494,10 +29516,51 @@ index e18edc04..75f5b840 100644
              self.mainPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: true, roundVideo: true)
              self.additionalPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: false, roundVideo: true)
 diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
-index 6444271d..c6a2d063 100644
+index 6444271d..4bcac404 100644
 --- a/submodules/TelegramUI/Sources/AppDelegate.swift
 +++ b/submodules/TelegramUI/Sources/AppDelegate.swift
-@@ -995,25 +995,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -58,12 +58,14 @@ import LiquidGlassShapes
+ import MTProtoRustEngine
+ import ChatControllerInteraction
+ import ChatMediaSend
++import os.log
+ 
+ #if DEBUG
+ import AlertComponent
+ #endif
+ 
+ private let handleVoipNotifications = false
++private let lendicGramLaunchLog = OSLog(subsystem: "org.lendicgram.client", category: "Launch")
+ 
+ private func isTonTransferUrl(_ url: URL) -> Bool {
+     return url.scheme?.lowercased() == "ton" && url.host?.lowercased() == "transfer"
+@@ -338,10 +340,12 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     private let regularDeviceToken = Promise<Data?>(nil)
+     
+     private var recaptchaClientsBySiteKey: [String: Promise<RecaptchaClient>] = [:]
++    private var appGroupUnavailableAtLaunch = false
+         
+     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+         precondition(!testIsLaunched)
+         testIsLaunched = true
++        os_log("Application launch started", log: lendicGramLaunchLog, type: .default)
+         CrashReportCollector.shared.start()
+         // Before any account asks for the speech model list: the library's version and this build.
+         ChatInputDictationModels.registerClient()
+@@ -688,9 +692,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         )
+         
+         guard let appGroupUrl = maybeAppGroupUrl else {
+-            self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))
++            self.appGroupUnavailableAtLaunch = true
++            os_log("Application launch stopped because the App Group container is unavailable", log: lendicGramLaunchLog, type: .error)
+             return true
+         }
++        os_log("App Group container opened", log: lendicGramLaunchLog, type: .default)
+         
+         var isDebugConfiguration = false
+         #if DEBUG
+@@ -995,25 +1001,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
              self.window?.rootViewController?.dismiss(animated: true, completion: nil)
          }, getAvailableAlternateIcons: {
              if #available(iOS 10.3, *) {
@@ -29529,6 +29592,26 @@ index 6444271d..c6a2d063 100644
              } else {
                  return []
              }
+@@ -1910,6 +1904,19 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+ 
+         self.mainWindow?.updateDeviceMetrics()
+         self.window?.makeKeyAndVisible()
++        os_log("Application window attached", log: lendicGramLaunchLog, type: .default)
++
++        if self.appGroupUnavailableAtLaunch {
++            let alert = UIAlertController(
++                title: "LendicGram",
++                message: "The App Group container is unavailable. Check that the signed app has an App Group matching its bundle identifier.",
++                preferredStyle: .alert
++            )
++            DispatchQueue.main.async { [weak self] in
++                self?.mainWindow?.presentNative(alert)
++            }
++            return
++        }
+ 
+         for context in connectionOptions.urlContexts {
+             let url = context.url
 diff --git a/submodules/TelegramUI/Sources/Chat/ChatBusinessBotPanelVisibility.swift b/submodules/TelegramUI/Sources/Chat/ChatBusinessBotPanelVisibility.swift
 new file mode 100644
 index 00000000..1090b1f0
