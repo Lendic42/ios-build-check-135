@@ -109,10 +109,10 @@ index 00000000..74d6a722
 +}
 diff --git a/Telegram/Telegram-iOS/LDAppIcon.xcassets/LDDefault.appiconset/Contents.json b/Telegram/Telegram-iOS/LDAppIcon.xcassets/LDDefault.appiconset/Contents.json
 new file mode 100644
-index 00000000..1d3aca58
+index 00000000..f73f62d3
 --- /dev/null
 +++ b/Telegram/Telegram-iOS/LDAppIcon.xcassets/LDDefault.appiconset/Contents.json
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,38 @@
 +{
 +  "images": [
 +    {
@@ -126,12 +126,6 @@ index 00000000..1d3aca58
 +      "idiom": "iphone",
 +      "scale": "3x",
 +      "size": "60x60"
-+    },
-+    {
-+      "filename": "LD-76.png",
-+      "idiom": "ipad",
-+      "scale": "1x",
-+      "size": "76x76"
 +    },
 +    {
 +      "filename": "LD-152.png",
