@@ -3,7 +3,7 @@ run-name: iPhone arm64 build (${{ inputs.target || 'lendicgram' }})
 on:
   push:
     branches: [main]
-    paths: [.github/workflows/ios-build.yml, "lendicgram-*-initial-port.patch"]
+    paths: [.github/workflows/ios-build.yml, "lendicgram-*-initial-port.patch", "lendicgram-*-profile-overlay.patch"]
   workflow_dispatch:
     inputs:
       target:
@@ -34,6 +34,11 @@ jobs:
           if [ "$BUILD_TARGET" = lendicgram ]; then
             git -C source apply --check "$GITHUB_WORKSPACE/lendicgram-${UPSTREAM_TAG#release-}-initial-port.patch"
             git -C source apply "$GITHUB_WORKSPACE/lendicgram-${UPSTREAM_TAG#release-}-initial-port.patch"
+            profile_patch="$GITHUB_WORKSPACE/lendicgram-${UPSTREAM_TAG#release-}-profile-overlay.patch"
+            if [[ -f "$profile_patch" ]]; then
+              git -C source apply --check "$profile_patch"
+              git -C source apply "$profile_patch"
+            fi
           fi
       - name: Select this Telegram release's toolchain
         working-directory: source

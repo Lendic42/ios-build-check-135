@@ -1,0 +1,727 @@
+diff --git a/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift b/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift
+new file mode 100644
+index 00000000..a14296fe
+--- /dev/null
++++ b/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift
+@@ -0,0 +1,49 @@
++import Foundation
++import SwiftSignalKit
++
++public struct ProfileDetailsSettings: Equatable {
++    public enum Option: String {
++        case hideAccountRating
++        case showProfileIdentifier
++        case showMutualContactBadge
++
++        fileprivate var key: String {
++            return "ProfileDisplay." + self.rawValue
++        }
++    }
++
++    private static let updates = ValuePromise(ProfileDetailsSettings.current, ignoreRepeated: true)
++
++    public let hidesRating: Bool
++    public let showsIdentifier: Bool
++    public let showsMutualContact: Bool
++
++    public static var current: ProfileDetailsSettings {
++        let defaults = UserDefaults.standard
++        return ProfileDetailsSettings(
++            hidesRating: defaults.bool(forKey: Option.hideAccountRating.key),
++            showsIdentifier: defaults.bool(forKey: Option.showProfileIdentifier.key),
++            showsMutualContact: defaults.bool(forKey: Option.showMutualContactBadge.key)
++        )
++    }
++
++    public static var signal: Signal<ProfileDetailsSettings, NoError> {
++        return self.updates.get()
++    }
++
++    public static func set(_ option: Option, value: Bool) {
++        UserDefaults.standard.set(value, forKey: option.key)
++        self.updates.set(self.current)
++    }
++
++    public func identifier(_ value: Int64) -> String? {
++        return self.showsIdentifier ? String(value) : nil
++    }
++
++    public func mutualContactLabel(isOtherPerson: Bool, isContact: Bool, isMutualContact: Bool, languageCode: String) -> String? {
++        guard self.showsMutualContact, isOtherPerson, isContact, isMutualContact else {
++            return nil
++        }
++        return languageCode == "ru" ? "Взаимный контакт" : "Mutual Contact"
++    }
++}
+diff --git a/submodules/TelegramPresentationData/Sources/SettingsHeaderPhoneSettings.swift b/submodules/TelegramPresentationData/Sources/SettingsHeaderPhoneSettings.swift
+new file mode 100644
+index 00000000..b596108d
+--- /dev/null
++++ b/submodules/TelegramPresentationData/Sources/SettingsHeaderPhoneSettings.swift
+@@ -0,0 +1,34 @@
++import Foundation
++import SwiftSignalKit
++
++public enum SettingsHeaderPhoneSettings {
++    private static let key = "ProfileDisplay.hidePhoneInSettings"
++    private static let updates = ValuePromise(SettingsHeaderPhoneSettings.isHidden, ignoreRepeated: true)
++
++    public static var isHidden: Bool {
++        return UserDefaults.standard.bool(forKey: self.key)
++    }
++
++    public static var signal: Signal<Bool, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setHidden(_ value: Bool) {
++        UserDefaults.standard.set(value, forKey: self.key)
++        self.updates.set(value)
++    }
++
++    public static func subtitle(username: String?, formattedPhone: @autoclosure () -> String, hidesPhone: Bool) -> String {
++        var parts: [String] = []
++        if !hidesPhone {
++            let phone = formattedPhone()
++            if !phone.isEmpty {
++                parts.append(phone)
++            }
++        }
++        if let username, !username.isEmpty {
++            parts.append("@" + username)
++        }
++        return parts.joined(separator: " • ")
++    }
++}
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift
+index 851047ae..9e50f0ac 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift
+@@ -10,8 +10,9 @@ import TextNodeWithEntities
+ import TelegramCore
+ 
+ final class PeerInfoScreenCommentItem: PeerInfoScreenItem {
+-    enum Icon {
++    enum Icon: Equatable {
+         case managedBot
++        case mutualContact
+     }
+     
+     enum LinkAction {
+@@ -20,6 +21,9 @@ final class PeerInfoScreenCommentItem: PeerInfoScreenItem {
+     
+     let id: AnyHashable
+     let icon: Icon?
++    var isSectionFooter: Bool {
++        return self.icon != .mutualContact
++    }
+     let text: String
+     let entities: [MessageTextEntity]?
+     let attributedPrefix: NSAttributedString?
+@@ -87,6 +91,7 @@ private final class PeerInfoScreenCommentItemNode: PeerInfoScreenItemNode {
+         }
+         
+         let themeUpdated = self.presentationData?.theme !== presentationData.theme
++        let iconUpdated = self.item?.icon != item.icon
+         self.item = item
+         self.presentationData = presentationData
+         
+@@ -191,10 +196,12 @@ private final class PeerInfoScreenCommentItemNode: PeerInfoScreenItemNode {
+                 self.view.addSubview(iconView)
+             }
+             
+-            if iconView.image == nil {
++            if iconUpdated || iconView.image == nil {
+                 switch icon {
+                 case .managedBot:
+                     iconView.image = UIImage(bundleImageName: "Peer Info/ManagedBotInlineTextIcon")?.withRenderingMode(.alwaysTemplate)
++                case .mutualContact:
++                    iconView.image = UIImage(systemName: "person.2", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.0, weight: .medium))
+                 }
+             }
+             iconView.tintColor = presentationData.theme.list.freeTextColor
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift
+index e0f1b153..9db0f805 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift
+@@ -1299,8 +1299,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
+             if title.replacingOccurrences(of: "\u{fe0e}", with: "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                 title = "" //"\u{00A0}"
+             }
++            let hidesSettingsPhone = self.isSettings && SettingsHeaderPhoneSettings.isHidden
+             if title.isEmpty {
+-                if case let .user(user) = peer, let phone = user.phone {
++                if !hidesSettingsPhone, case let .user(user) = peer, let phone = user.phone {
+                     title = formatPhoneNumber(context: self.context, number: phone)
+                 } else if let addressName = peer.addressName {
+                     title = "@\(addressName)"
+@@ -1314,12 +1315,15 @@ final class PeerInfoHeaderNode: ASDisplayNode {
+             smallTitleAttributes = MultiScaleTextState.Attributes(font: Font.medium(28.0), color: .white, shadowColor: titleShadowColor)
+             
+             if self.isSettings, case let .user(user) = peer {
+-                var subtitle = formatPhoneNumber(context: self.context, number: user.phone ?? "")
+-                
+-                if let mainUsername = user.addressName, !mainUsername.isEmpty {
+-                    subtitle = "\(subtitle) • @\(mainUsername)"
++                if hidesSettingsPhone {
++                    subtitleStringText = SettingsHeaderPhoneSettings.subtitle(username: user.addressName, formattedPhone: "", hidesPhone: true)
++                } else {
++                    var subtitle = formatPhoneNumber(context: self.context, number: user.phone ?? "")
++                    if let mainUsername = user.addressName, !mainUsername.isEmpty {
++                        subtitle = "\(subtitle) • @\(mainUsername)"
++                    }
++                    subtitleStringText = subtitle
+                 }
+-                subtitleStringText = subtitle
+                 subtitleAttributes = MultiScaleTextState.Attributes(font: Font.regular(17.0), color: .white)
+                 smallSubtitleAttributes = MultiScaleTextState.Attributes(font: Font.regular(16.0), color: .white, shadowColor: titleShadowColor)
+                 
+@@ -1494,7 +1498,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
+ 
+         self.avatarListNode.avatarContainerNode.updateAccessibility(label: presentationData.strings.Privacy_ProfilePhoto, moreLabel: presentationData.strings.Common_More)
+         
+-        if let starRating = self.currentStarRating {
++        if !ProfileDetailsSettings.current.hidesRating, let starRating = self.currentStarRating {
+             let subtitleRating: ComponentView<Empty>
+             var subtitleRatingTransition = ComponentTransition(transition)
+             if let current = self.subtitleRating {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+index 7dcf0dc0..f7a60b6e 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+@@ -107,6 +107,8 @@ func infoItems(
+         let ItemAbout = 3003
+         let ItemNote = 3004
+         let ItemAppFooter = 3005
++        let ItemAccountId = 3006
++        let ItemMutualContact = 3007
+         let ItemAffiliate = 4000
+         let ItemAffiliateInfo = 4001
+         let ItemBusinessHours = 5000
+@@ -180,6 +182,22 @@ func infoItems(
+             ))
+         }
+         
++        let profileDetails = ProfileDetailsSettings.current
++        if let mutualContact = profileDetails.mutualContactLabel(
++            isOtherPerson: !isMyProfile && user.id != context.account.peerId && user.botInfo == nil && !user.isDeleted,
++            isContact: data.isContact,
++            isMutualContact: user.flags.contains(.mutualContact),
++            languageCode: presentationData.strings.baseLanguageCode
++        ) {
++            items[currentPeerInfoSection]!.append(PeerInfoScreenCommentItem(id: ItemMutualContact, icon: .mutualContact, text: mutualContact))
++        }
++        if let identifier = profileDetails.identifier(user.id.id._internalGetInt64Value()) {
++            items[currentPeerInfoSection]!.append(PeerInfoScreenLabeledValueItem(id: ItemAccountId, label: "ID", text: identifier, textColor: .accent, action: { _, _ in
++                UIPasteboard.general.string = identifier
++            }, longTapAction: nil, contextAction: nil, requestLayout: { animated in
++                interaction.requestLayout(animated)
++            }))
++        }
+         if let phone = user.phone {
+             let formattedPhone = formatPhoneNumber(context: context, number: phone)
+             let label: String
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+index 25a03b27..3f495587 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+@@ -391,6 +391,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+     let sourceMessageId: EngineMessage.Id?
+     var canDeleteReaction = false
+     var dataDisposable: Disposable?
++    private var profileDisplayDisposable: Disposable?
+     
+     let activeActionDisposable = MetaDisposable()
+     let logoutConfirmationDisposable = MetaDisposable()
+@@ -2255,7 +2256,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+                     return
+                 }
+                 var actions: [ContextMenuAction] = []
+-                if copyPhone, let phone = user.phone, !phone.isEmpty {
++                if copyPhone, !SettingsHeaderPhoneSettings.isHidden, let phone = user.phone, !phone.isEmpty {
+                     actions.append(ContextMenuAction(content: .text(title: strongSelf.presentationData.strings.Settings_CopyPhoneNumber, accessibilityLabel: strongSelf.presentationData.strings.Settings_CopyPhoneNumber), action: { [weak self] in
+                         if let strongSelf = self {
+                             UIPasteboard.general.string = formatPhoneNumber(context: strongSelf.context, number: phone)
+@@ -2277,6 +2278,9 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+                     }))
+                 }
+                 
++                guard !actions.isEmpty else {
++                    return
++                }
+                 let contextMenuController = makeContextMenuController(actions: actions)
+                 strongSelf.controller?.present(contextMenuController, in: .window(.root), with: ContextMenuControllerPresentationArguments(sourceNodeAndRect: { [weak self] in
+                     if let strongSelf = self {
+@@ -2764,6 +2768,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+     
+     deinit {
+         self.dataDisposable?.dispose()
++        self.profileDisplayDisposable?.dispose()
+         self.walletStickersPreloadDisposable.dispose()
+         self.hiddenMediaDisposable?.dispose()
+         self.activeActionDisposable.dispose()
+@@ -2800,7 +2805,15 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
+     
+     override func didLoad() {
+         super.didLoad()
+-                
++
++        let profileDisplay = self.isSettings
++            ? combineLatest(SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal) |> map { $0.1 }
++            : ProfileDetailsSettings.signal
++        self.profileDisplayDisposable = (profileDisplay
++        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
++            self?.requestLayout()
++        })
++
+         self.view.disablesInteractiveTransitionGestureRecognizerNow = { [weak self] in
+             if let strongSelf = self {
+                 return strongSelf.state.isEditing
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenItemSectionContainerNode.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenItemSectionContainerNode.swift
+index 7a821b3c..b395c51d 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenItemSectionContainerNode.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenItemSectionContainerNode.swift
+@@ -81,7 +81,7 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
+             let bottomItem: PeerInfoScreenItem?
+             if i == items.count - 1 {
+                 bottomItem = nil
+-            } else if items[i + 1] is PeerInfoScreenCommentItem {
++            } else if (items[i + 1] as? PeerInfoScreenCommentItem)?.isSectionFooter == true {
+                 bottomItem = nil
+             } else {
+                 bottomItem = items[i + 1]
+@@ -96,8 +96,7 @@ final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
+                 alphaTransition.updateAlpha(node: itemNode, alpha: 1.0)
+             }
+             
+-            if item is PeerInfoScreenCommentItem {
+-            } else {
++            if (item as? PeerInfoScreenCommentItem)?.isSectionFooter != true {
+                 contentWithBackgroundHeight += itemHeight
+             }
+             contentHeight += itemHeight
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift
+index 91b084cd..1237e2a4 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift
+@@ -95,6 +95,7 @@ public enum ProfileAction: Equatable {
+     case openPhoneCollectible
+     case phoneCall
+     case copyPhone
++    case copyAccountIdentifier(String)
+     case shareUsername
+     case openAdditionalUsername(String)
+     case copyUsername
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileContent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileContent.swift
+index 69205eb3..b84e3e6a 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileContent.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileContent.swift
+@@ -153,6 +153,8 @@ public struct ProfileSnapshot: Equatable {
+     public var title: String
+     public var statusText: String
+     public var level: Int?
++    public var accountIdentifier: String?
++    public var mutualContactLabel: String?
+     public var badge: ProfileBadge?
+     public var look: ProfileLook
+     /// From today's `peerInfoHeaderButtons`, mapped.
+@@ -271,6 +273,8 @@ public struct ProfileSnapshot: Equatable {
+ 
+ /// A row of the info card.
+ public enum ProfileInfoRow: Equatable {
++    case accountIdentifier(String)
++    case mutualContact(String)
+     /// `isAnonymous`: a "+888" number, labelled as an anonymous number.
+     case phone(String, isAnonymous: Bool)
+     case username(main: String, additional: [String])
+@@ -396,6 +400,12 @@ public func profileContent(_ s: ProfileSnapshot) -> ProfileContent {
+         return profileChannelContent(s, channel: channel)
+     }
+     var infoRows: [ProfileInfoRow] = []
++    if let label = s.mutualContactLabel {
++        infoRows.append(.mutualContact(label))
++    }
++    if let identifier = s.accountIdentifier {
++        infoRows.append(.accountIdentifier(identifier))
++    }
+     if let phone = s.phone, !phone.isEmpty {
+         infoRows.append(.phone(phone, isAnonymous: phone.hasPrefix("+888")))
+     }
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileRowInteractions.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileRowInteractions.swift
+index d9038f8d..d70ff42d 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileRowInteractions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileRowInteractions.swift
+@@ -91,6 +91,10 @@ private func menuItem(_ kind: ProfileMenuItemKind, _ action: ProfileAction) -> P
+ /// a non-contact too, entering an edit mode whose fields are disabled (slice 3a, Decision 8).
+ public func profileRowInteraction(_ row: ProfileInfoRow, context: ProfileRowContext) -> ProfileRowInteraction {
+     switch row {
++    case let .accountIdentifier(identifier):
++        return ProfileRowInteraction(tap: .perform(.copyAccountIdentifier(identifier)), menu: [])
++    case .mutualContact:
++        return ProfileRowInteraction(tap: .none, menu: [])
+     case let .phone(_, isAnonymous) where context.isMyProfile:
+         // My Profile (OPH:87-145): Edit (the change-number flow) and Copy, no calls.
+         return ProfileRowInteraction(
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileSharingHandler.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileSharingHandler.swift
+index c8fbef89..f78a2e7d 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileSharingHandler.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileSharingHandler.swift
+@@ -50,6 +50,8 @@ final class ProfileSharingHandler: ProfileActionHandler {
+             self.openPhoneCall()
+         case .copyPhone:
+             self.copyPhone()
++        case let .copyAccountIdentifier(identifier):
++            UIPasteboard.general.string = identifier
+         case .shareTopicLink:
+             // Today's `openUsername(linkText, true)`: the link shared (a username's collectible info when it has one).
+             if let link = self.topicLink {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreen.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreen.swift
+index a1e90cd2..245a44d8 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreen.swift
+@@ -108,6 +108,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
+     private let storyListContext: PeerExpiringStoryListContext?
+     private let firstStoryState: PeerExpiringStoryListContext.State?
+     private var dataDisposable: Disposable?
++    private var profileDetails = ProfileDetailsSettings.current
+     private var settingsDisposable: Disposable?
+     /// Opened from a reaction: the reaction's message, for `canDeleteReaction`.
+     private var reactionDisposable: Disposable?
+@@ -412,8 +413,8 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
+             self.search.prepareMembersSearch(peerId: peerId)
+         }
+ 
+-        self.dataDisposable = (combineLatest(queue: Queue.mainQueue(), self.screenData.get(), sharedPresentationData.get(), safetyHandler.forceIsContact.get())
+-        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData, forceIsContact in
++        self.dataDisposable = (combineLatest(queue: Queue.mainQueue(), self.screenData.get(), sharedPresentationData.get(), safetyHandler.forceIsContact.get(), ProfileDetailsSettings.signal)
++        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData, forceIsContact, profileDetails in
+             guard let self else {
+                 return
+             }
+@@ -423,7 +424,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
+             // and `updatePageComponent()` then loads the page's view inside init: harmless, and only a little early.
+             if let initialDataReplay = self.initialDataReplay {
+                 self.initialDataReplay = nil
+-                if data === initialDataReplay && presentationData === self.presentationData && !forceIsContact {
++                if data === initialDataReplay && presentationData === self.presentationData && !forceIsContact && self.profileDetails == profileDetails {
+                     return
+                 }
+             }
+@@ -435,6 +436,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
+             }
+             self.isContactForced = data.forceIsContact
+             let stringsUpdated = self.presentationData.strings !== presentationData.strings
++            self.profileDetails = profileDetails
+             self.currentData = data
+             self.presentationData = presentationData
+             self.actionEnvironment.data = data
+@@ -773,7 +775,7 @@ public final class ProfileScreen: ViewControllerComponentContainer, PeerInfoScre
+     }
+ 
+     private func updatePageComponent(transition: ComponentTransition = .immediate) {
+-        self.updateComponent(component: AnyComponent(ProfileScreenComponent(context: self.context, peerId: self.peerId, isOpenedFromChat: self.isOpenedFromChat, data: self.currentData, presentationData: self.presentationData, isContactForced: self.isContactForced, reaction: self.reactionState, callEntries: self.callEntries, accountIsFromUS: self.accountIsFromUS, translationSettings: self.translationSettings, storyListContext: self.storyListContext, storyState: self.firstStoryState)), transition: transition)
++        self.updateComponent(component: AnyComponent(ProfileScreenComponent(context: self.context, peerId: self.peerId, isOpenedFromChat: self.isOpenedFromChat, data: self.currentData, presentationData: self.presentationData, isContactForced: self.isContactForced, reaction: self.reactionState, callEntries: self.callEntries, accountIsFromUS: self.accountIsFromUS, translationSettings: self.translationSettings, storyListContext: self.storyListContext, storyState: self.firstStoryState, profileDetails: self.profileDetails)), transition: transition)
+     }
+ 
+     required public init(coder aDecoder: NSCoder) {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
+index 2ed1688f..e763f9d0 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
+@@ -62,10 +62,11 @@ final class ProfileScreenComponent: Component {
+     /// on the first frame. nil for a peer without a story list (anything but users and channels).
+     let storyListContext: PeerExpiringStoryListContext?
+     let storyState: PeerExpiringStoryListContext.State?
++    let profileDetails: ProfileDetailsSettings
+     /// The initial data's mark files (`ProfileScreenInitialData.markFiles`): the header keeps them for its first layout.
+     let markFiles: [Int64: TelegramMediaFile]
+ 
+-    init(context: AccountContext, peerId: EnginePeer.Id, isOpenedFromChat: Bool, data: PeerInfoScreenData?, presentationData: PresentationData, isContactForced: Bool, reaction: ProfileReactionState?, callEntries: [ProfileCallEntry], accountIsFromUS: Bool, translationSettings: TranslationSettings, storyListContext: PeerExpiringStoryListContext?, storyState: PeerExpiringStoryListContext.State?, markFiles: [Int64: TelegramMediaFile] = [:]) {
++    init(context: AccountContext, peerId: EnginePeer.Id, isOpenedFromChat: Bool, data: PeerInfoScreenData?, presentationData: PresentationData, isContactForced: Bool, reaction: ProfileReactionState?, callEntries: [ProfileCallEntry], accountIsFromUS: Bool, translationSettings: TranslationSettings, storyListContext: PeerExpiringStoryListContext?, storyState: PeerExpiringStoryListContext.State?, profileDetails: ProfileDetailsSettings = .current, markFiles: [Int64: TelegramMediaFile] = [:]) {
+         self.context = context
+         self.peerId = peerId
+         self.isOpenedFromChat = isOpenedFromChat
+@@ -78,6 +79,7 @@ final class ProfileScreenComponent: Component {
+         self.translationSettings = translationSettings
+         self.storyListContext = storyListContext
+         self.storyState = storyState
++        self.profileDetails = profileDetails
+         self.markFiles = markFiles
+     }
+ 
+@@ -112,6 +114,9 @@ final class ProfileScreenComponent: Component {
+         if lhs.translationSettings != rhs.translationSettings {
+             return false
+         }
++        if lhs.profileDetails != rhs.profileDetails {
++            return false
++        }
+         if lhs.storyListContext !== rhs.storyListContext {
+             return false
+         }
+@@ -145,6 +150,10 @@ final class ProfileScreenComponent: Component {
+     /// A row's id: its kind, stable across updates (row views, menus and expanded state are keyed by it).
+     static func rowId(_ row: ProfileInfoRow) -> String {
+         switch row {
++        case .accountIdentifier:
++            return "accountIdentifier"
++        case .mutualContact:
++            return "mutualContact"
+         case .phone:
+             return "phone"
+         case .topicLink:
+@@ -255,6 +264,14 @@ final class ProfileScreenComponent: Component {
+             var collapse: ProfileInfoCardView.Collapse?
+             let rowId = ProfileScreenComponent.rowId(row)
+             switch row {
++            case let .accountIdentifier(identifier):
++                label = "ID"
++                value = identifier
++                valueText = NSAttributedString(string: value, attributes: ProfileInfoCardView.valueAttributes(color: colors.accentAction))
++            case let .mutualContact(text):
++                label = ""
++                value = text
++                valueText = NSAttributedString(string: value, attributes: ProfileInfoCardView.labelAttributes(color: colors.label))
+             case let .phone(phone, isAnonymous):
+                 label = isAnonymous ? strings.UserInfo_AnonymousNumberLabel : strings.ContactInfo_PhoneLabelMobile
+                 value = phone
+@@ -1174,7 +1191,7 @@ final class ProfileScreenComponent: Component {
+             if let data = component.data {
+                 let context = component.context
+                 let translationSettings = component.translationSettings
+-                self.snapshot = ProfileSnapshot(data: data, context: context, presentationData: component.presentationData, isOpenedFromChat: component.isOpenedFromChat, sharedMediaFromForumTopic: self.controller?.sharedMediaFromForumTopic, videoCallsEnabled: availableSize.width > 320.0, callEntries: component.callEntries, reaction: component.reaction, accountIsFromUS: component.accountIsFromUS, thread: self.controller?.actionEnvironment.thread, channelBoostLevel: self.controller?.actionEnvironment.channelBoostStatus?.level, isMyProfile: data.peer?.id == context.account.peerId && profileEntryIsMyProfile(self.controller?.entry ?? .generic), canTranslateText: { text in
++                self.snapshot = ProfileSnapshot(data: data, context: context, presentationData: component.presentationData, isOpenedFromChat: component.isOpenedFromChat, sharedMediaFromForumTopic: self.controller?.sharedMediaFromForumTopic, videoCallsEnabled: availableSize.width > 320.0, callEntries: component.callEntries, reaction: component.reaction, accountIsFromUS: component.accountIsFromUS, thread: self.controller?.actionEnvironment.thread, channelBoostLevel: self.controller?.actionEnvironment.channelBoostStatus?.level, isMyProfile: data.peer?.id == context.account.peerId && profileEntryIsMyProfile(self.controller?.entry ?? .generic), profileDetails: component.profileDetails, canTranslateText: { text in
+                     return canTranslateText(context: context, text: text, showTranslate: translationSettings.showTranslate, showTranslateIfTopical: false, ignoredLanguages: translationSettings.ignoredLanguages).canTranslate
+                 })
+             } else {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileSnapshotAdapter.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileSnapshotAdapter.swift
+index 9b2cd443..6497cc23 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileSnapshotAdapter.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileSnapshotAdapter.swift
+@@ -29,7 +29,7 @@ extension ProfileSnapshot {
+     /// `accountIsFromUS` hides the anonymous-number tip; `canTranslateText` answers for the bio with the account's
+     /// translation settings (both resolved by the screen). `sharedMediaFromForumTopic` is a channel's direct-messages
+     /// thread with the user the profile was opened from, whose header has Message (`peerInfoHeaderIsInUserChat`).
+-    init?(data: PeerInfoScreenData, context: AccountContext, presentationData: PresentationData, isOpenedFromChat: Bool, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)? = nil, videoCallsEnabled: Bool, callEntries: [ProfileCallEntry] = [], reaction: ProfileReactionState? = nil, accountIsFromUS: Bool = false, thread: ChatReplyThreadMessage? = nil, channelBoostLevel: Int? = nil, isMyProfile: Bool = false, canTranslateText: (String) -> Bool = { _ in false }) {
++    init?(data: PeerInfoScreenData, context: AccountContext, presentationData: PresentationData, isOpenedFromChat: Bool, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)? = nil, videoCallsEnabled: Bool, callEntries: [ProfileCallEntry] = [], reaction: ProfileReactionState? = nil, accountIsFromUS: Bool = false, thread: ChatReplyThreadMessage? = nil, channelBoostLevel: Int? = nil, isMyProfile: Bool = false, profileDetails: ProfileDetailsSettings = .current, canTranslateText: (String) -> Bool = { _ in false }) {
+         guard let peer = data.peer, case let .user(user) = peer else {
+             // A group's page (slice 5a).
+             if let group = ProfileSnapshot(groupData: data, context: context, presentationData: presentationData, isOpenedFromChat: isOpenedFromChat, thread: thread, canTranslateText: canTranslateText) {
+@@ -68,7 +68,7 @@ extension ProfileSnapshot {
+         }
+ 
+         var level: Int?
+-        if let starRating = cachedUserData?.starRating {
++        if !profileDetails.hidesRating, let starRating = cachedUserData?.starRating {
+             level = Int(starRating.level)
+         }
+ 
+@@ -209,6 +209,13 @@ extension ProfileSnapshot {
+                 canTranslateBio: cachedUserData?.about.flatMap { $0.isEmpty ? nil : canTranslateText($0) } ?? false
+             )
+         )
++        self.accountIdentifier = profileDetails.identifier(user.id.id._internalGetInt64Value())
++        self.mutualContactLabel = profileDetails.mutualContactLabel(
++            isOtherPerson: !isMyProfile && user.id != context.account.peerId && user.botInfo == nil && !user.isDeleted,
++            isContact: data.isContact,
++            isMutualContact: user.flags.contains(.mutualContact),
++            languageCode: strings.baseLanguageCode
++        )
+         self.hasCommunity = data.linkedCommunityData != nil
+         self.firstName = user.firstName ?? ""
+         self.lastName = user.lastName ?? ""
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsHeaderTaps.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsHeaderTaps.swift
+index c1d9806f..1dd72cf5 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsHeaderTaps.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsHeaderTaps.swift
+@@ -20,7 +20,7 @@ extension SettingsScreen {
+         }
+         let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+         var actions: [ContextMenuAction] = []
+-        if let phone = user.phone, !phone.isEmpty {
++        if !SettingsHeaderPhoneSettings.isHidden, let phone = user.phone, !phone.isEmpty {
+             actions.append(ContextMenuAction(content: .text(title: presentationData.strings.Settings_CopyPhoneNumber, accessibilityLabel: presentationData.strings.Settings_CopyPhoneNumber), action: { [weak self] in
+                 guard let self else {
+                     return
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
+index e7cec918..5a49bfbf 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
+@@ -142,7 +142,7 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
+ 
+         super.init(
+             context: context,
+-            component: SettingsScreenComponent(context: context, data: nil, presentationData: presentationData),
++            component: SettingsScreenComponent(context: context, data: nil, presentationData: presentationData, hidesPhone: SettingsHeaderPhoneSettings.isHidden),
+             navigationBarAppearance: .transparent,
+             updatedPresentationData: nil
+         )
+@@ -476,8 +476,8 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
+             return data?.hasSecretValues ?? false
+         }
+         let data = peerInfoScreenSettingsData(context: context, peerId: self.peerId, accountsAndPeers: self.accountsAndPeers.get() |> map { $0.1 }, activeSessionsContextAndCount: self.activeSessionsContextAndCount.get(), notificationExceptions: self.notificationExceptions.get(), privacySettings: self.privacySettings.get(), archivedStickerPacks: self.archivedPacks.get(), hasPassport: hasPassport, starsContext: self.starsContext, tonContext: self.tonContext)
+-        self.dataDisposable = (combineLatest(queue: .mainQueue(), data, context.sharedContext.presentationData)
+-        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData in
++        self.dataDisposable = (combineLatest(queue: .mainQueue(), data, context.sharedContext.presentationData, SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal)
++        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData, hidesPhone, profileDetails in
+             guard let self else {
+                 return
+             }
+@@ -503,7 +503,7 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
+                 self.appliedBackTitleStrings = presentationData.strings
+                 self.navigationItem.backBarButtonItem = UIBarButtonItem(title: presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
+             }
+-            self.updateComponent(component: AnyComponent(SettingsScreenComponent(context: context, data: data, presentationData: presentationData)), transition: transition)
++            self.updateComponent(component: AnyComponent(SettingsScreenComponent(context: context, data: data, presentationData: presentationData, hidesPhone: hidesPhone, profileDetails: profileDetails)), transition: transition)
+             // Today's `ready`: on the first data, so a tab switch waits for the filled page.
+             if !self.didSetReady {
+                 self.didSetReady = true
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
+index 7fc6ee30..508bb549 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
+@@ -28,15 +28,19 @@ final class SettingsScreenComponent: Component {
+     let context: AccountContext
+     let data: PeerInfoScreenData?
+     let presentationData: PresentationData
++    let hidesPhone: Bool
++    let profileDetails: ProfileDetailsSettings
+ 
+-    init(context: AccountContext, data: PeerInfoScreenData?, presentationData: PresentationData) {
++    init(context: AccountContext, data: PeerInfoScreenData?, presentationData: PresentationData, hidesPhone: Bool, profileDetails: ProfileDetailsSettings = .current) {
+         self.context = context
+         self.data = data
+         self.presentationData = presentationData
++        self.hidesPhone = hidesPhone
++        self.profileDetails = profileDetails
+     }
+ 
+     static func ==(lhs: SettingsScreenComponent, rhs: SettingsScreenComponent) -> Bool {
+-        return lhs.context === rhs.context && lhs.data === rhs.data && lhs.presentationData === rhs.presentationData
++        return lhs.context === rhs.context && lhs.data === rhs.data && lhs.presentationData === rhs.presentationData && lhs.hidesPhone == rhs.hidesPhone && lhs.profileDetails == rhs.profileDetails
+     }
+ 
+     final class View: UIView, ProfilePageCoreHost {
+@@ -164,20 +168,6 @@ final class SettingsScreenComponent: Component {
+             fatalError("init(coder:) has not been implemented")
+         }
+ 
+-        /// The status line under the name: "+phone • @username", as today's Settings (Q §3).
+-        static func statusText(context: AccountContext, peer: EnginePeer?) -> String {
+-            guard case let .user(user) = peer else {
+-                return ""
+-            }
+-            var parts: [String] = []
+-            if let phone = user.phone, !phone.isEmpty {
+-                parts.append(formatPhoneNumber(context: context, number: phone))
+-            }
+-            if let username = user.addressName, !username.isEmpty {
+-                parts.append("@\(username)")
+-            }
+-            return parts.joined(separator: " • ")
+-        }
+ 
+         func update(component: SettingsScreenComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
+             self.isInUpdate = true
+@@ -215,8 +205,16 @@ final class SettingsScreenComponent: Component {
+             let bandMinX = bandInsets.left
+             let bandWidth = availableSize.width - bandInsets.left - bandInsets.right
+ 
+-            if let data = component.data, var snapshot = ProfileSnapshot(data: data, context: component.context, presentationData: component.presentationData, isOpenedFromChat: false, videoCallsEnabled: false, isMyProfile: true) {
+-                snapshot.statusText = View.statusText(context: component.context, peer: data.peer)
++            if let data = component.data, var snapshot = ProfileSnapshot(data: data, context: component.context, presentationData: component.presentationData, isOpenedFromChat: false, videoCallsEnabled: false, isMyProfile: true, profileDetails: component.profileDetails) {
++                if case let .user(user) = data.peer {
++                    snapshot.statusText = SettingsHeaderPhoneSettings.subtitle(
++                        username: user.addressName,
++                        formattedPhone: user.phone.flatMap { $0.isEmpty ? nil : formatPhoneNumber(context: component.context, number: $0) } ?? "",
++                        hidesPhone: component.hidesPhone
++                    )
++                } else {
++                    snapshot.statusText = ""
++                }
+                 core.snapshot = snapshot
+                 // The pattern behind the avatar on a coloured page (today's cover).
+                 core.updateHeaderPattern(peer: data.peer, isSuspiciousPeer: false)
+diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
+index d2f3c173..8d557873 100644
+--- a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
++++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
+@@ -51,12 +51,16 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+         case hideChatListTitle
+         case hideChatListStoryDrawer
+         case chatListBackdrop
++        case hideSettingsHeaderPhone
++        case hideAccountRating
++        case showProfileIdentifier
++        case showMutualContact
+ 
+         var catalogSection: LendicGramSettingsSection {
+             switch self {
+             case .lightMessageOutline, .inlineButtonGlass, .dimmerGlass, .keepGlassWhenHot:
+                 return .glass
+-            case .preciseProfileLastSeen:
++            case .preciseProfileLastSeen, .hideSettingsHeaderPhone, .hideAccountRating, .showProfileIdentifier, .showMutualContact:
+                 return .profiles
+             case .hideContactsTab, .onlySelectedTabTitle, .emphasizedSelectedTab:
+                 return .tabs
+@@ -92,6 +96,14 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+                 return inRussian ? "Править свои сообщения двойным касанием" : "Double-Tap Your Message to Edit"
+             case .startRoundVideoWithRearCamera:
+                 return inRussian ? "Записывать кружки с задней камеры" : "Start Video Messages with the Rear Camera"
++            case .hideAccountRating:
++                return inRussian ? "Скрыть рейтинг аккаунта" : "Hide Account Rating"
++            case .showProfileIdentifier:
++                return inRussian ? "Показывать ID аккаунта" : "Show Account ID"
++            case .showMutualContact:
++                return inRussian ? "Помечать взаимные контакты" : "Label Mutual Contacts"
++            case .hideSettingsHeaderPhone:
++                return inRussian ? "Скрыть номер в шапке настроек" : "Hide Phone Number in Settings Header"
+             case .preciseProfileLastSeen:
+                 return inRussian ? "Показывать точное время последнего визита в профиле" : "Show Exact Last-Seen Time in Profiles"
+             case .lightMessageOutline:
+@@ -155,6 +167,14 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+                 RoundVideoCameraSettings.setPrefersRearCamera(value)
+             case .preciseProfileLastSeen:
+                 ProfileLastSeenSettings.setShowsSeconds(value)
++            case .hideSettingsHeaderPhone:
++                SettingsHeaderPhoneSettings.setHidden(value)
++            case .hideAccountRating:
++                ProfileDetailsSettings.set(.hideAccountRating, value: value)
++            case .showProfileIdentifier:
++                ProfileDetailsSettings.set(.showProfileIdentifier, value: value)
++            case .showMutualContact:
++                ProfileDetailsSettings.set(.showMutualContactBadge, value: value)
+             case .lightMessageOutline:
+                 FrostedTextBubbleSettings.setLightOutline(value)
+             case .inlineButtonGlass:
+@@ -414,7 +434,7 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+         DraftCharacterCounterSettings.signal,
+         DoubleTapMessageEditSettings.signal,
+         RoundVideoCameraSettings.signal,
+-        ProfileLastSeenSettings.signal,
++        combineLatest(ProfileLastSeenSettings.signal, SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal),
+         glassSettings,
+         TabBarContactsVisibilitySettings.signal,
+         CenteredChatHeaderSettings.signal,
+@@ -427,7 +447,7 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+         ChatListBackdropSettings.signal,
+         query.get()
+     )
+-    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, showsExactLastSeen, glassSettings, hidesContactsTab, centeredChatHeader, chatListSettings, tabBarTitleSettings, tabBarSizing, tabBarMaterial, folderSettings, chatListHeaderSettings, chatListBackdrop, searchText -> (ItemListControllerState, (ItemListNodeState, Any)) in
++    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, profileSettings, glassSettings, hidesContactsTab, centeredChatHeader, chatListSettings, tabBarTitleSettings, tabBarSizing, tabBarMaterial, folderSettings, chatListHeaderSettings, chatListBackdrop, searchText -> (ItemListControllerState, (ItemListNodeState, Any)) in
+         let inRussian = presentation.strings.baseLanguageCode == "ru"
+         let presentationData = ItemListPresentationData(presentation)
+         let options: [(LendicGramSettingsEntry.Option, Bool)] = [
+@@ -437,7 +457,11 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+             (.draftCharacterCounter, showsDraftCount),
+             (.doubleTapMessageEdit, editsOnDoubleTap),
+             (.startRoundVideoWithRearCamera, startsRoundVideoWithRearCamera),
+-            (.preciseProfileLastSeen, showsExactLastSeen),
++            (.preciseProfileLastSeen, profileSettings.0),
++            (.hideSettingsHeaderPhone, profileSettings.1),
++            (.hideAccountRating, profileSettings.2.hidesRating),
++            (.showProfileIdentifier, profileSettings.2.showsIdentifier),
++            (.showMutualContact, profileSettings.2.showsMutualContact),
+             (.lightMessageOutline, glassSettings.1),
+             (.dimmerGlass, glassSettings.2),
+             (.keepGlassWhenHot, glassSettings.3),
