@@ -25,7 +25,7 @@ index 63039ccf..30d4a6d4 100644
                  if canReset && isFreshInstallation {
                      try resetLocalSecrets?()
 diff --git a/submodules/PasscodeCore/Sources/Passcode.swift b/submodules/PasscodeCore/Sources/Passcode.swift
-index 549dd26c..ad1ef0fc 100644
+index 549dd26c..1b597cdf 100644
 --- a/submodules/PasscodeCore/Sources/Passcode.swift
 +++ b/submodules/PasscodeCore/Sources/Passcode.swift
 @@ -14,12 +14,14 @@ public struct PasscodeConfiguration: Equatable, Sendable {
@@ -52,7 +52,7 @@ index 549dd26c..ad1ef0fc 100644
          self.configuration = configuration
          self.resolvePrivateAccessGroup = privateAccessGroup
      }
-@@ -69,6 +72,37 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+@@ -69,6 +72,66 @@ public final class PasscodeEnvironment: @unchecked Sendable {
          return self.configuration?.processRole == .mainApp
      }
  
@@ -75,22 +75,63 @@ index 549dd26c..ad1ef0fc 100644
 +
 +    public func validateAppLocalKeychainAccess() throws {
 +        guard self.usesAppLocalKeychain else { return }
++        _ = try self.privateAccessGroup()
++    }
++
++    static func resolveDefaultPrivateAccessGroup(
++        appGroupIdentifier: String,
++        add: ([String: Any]) -> (OSStatus, [String: Any]?) = { attributes in
++            var item: CFTypeRef?
++            let status = SecItemAdd(attributes as CFDictionary, &item)
++            return (status, item as? [String: Any])
++        },
++        delete: ([String: Any]) -> OSStatus = { SecItemDelete($0 as CFDictionary) }
++    ) throws -> String {
++        // A temporary item lets Security select the group from the actual application signature.
 +        let query: [String: Any] = [
 +            kSecClass as String: kSecClassGenericPassword,
-+            kSecAttrAccessGroup as String: try self.privateAccessGroup(),
-+            kSecAttrService as String: self.appLocalService("startup"),
-+            kSecMatchLimit as String: kSecMatchLimitOne
++            kSecAttrService as String: "org.lendicgram.local.startup-probe",
++            kSecAttrAccount as String: UUID().uuidString,
++            kSecAttrSynchronizable as String: false
 +        ]
-+        let status = SecItemCopyMatching(query as CFDictionary, nil)
-+        guard status == errSecSuccess || status == errSecItemNotFound else {
-+            throw PasscodeError.keychain(status)
++        var insert = query
++        insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
++        insert[kSecValueData as String] = Data([0])
++        insert[kSecReturnAttributes as String] = true
++        let (status, attributes) = add(insert)
++        guard status == errSecSuccess else { throw PasscodeError.keychain(status) }
++
++        let group = attributes?[kSecAttrAccessGroup as String] as? String
++        var deletion = query
++        if let group {
++            deletion[kSecAttrAccessGroup as String] = group
 +        }
++        let deletionStatus = delete(deletion)
++        guard deletionStatus == errSecSuccess else { throw PasscodeError.keychain(deletionStatus) }
++        guard let group,
++              !group.hasPrefix("group."),
++              group.hasSuffix("." + appGroupIdentifier.dropFirst("group.".count)) else {
++            throw PasscodeError.unavailable
++        }
++        return group
 +    }
 +
      public func sharedAccessGroup() throws -> String {
          self.mutex.lock()
          defer { self.mutex.unlock() }
-@@ -124,7 +158,7 @@ final class PasscodeKeychain: PasscodeStorage {
+@@ -91,6 +154,11 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+         defer { self.mutex.unlock() }
+         guard let configuration = self.configuration, configuration.processRole == .mainApp else { throw PasscodeError.unavailable }
+         if let group = self.resolvedPrivateAccessGroup { return group }
++        if configuration.usesAppLocalKeychain {
++            let group = try Self.resolveDefaultPrivateAccessGroup(appGroupIdentifier: configuration.appGroupIdentifier)
++            self.resolvedPrivateAccessGroup = group
++            return group
++        }
+         guard let group = self.resolvePrivateAccessGroup?(), !group.isEmpty else {
+             throw PasscodeError.unavailable
+         }
+@@ -124,7 +192,7 @@ final class PasscodeKeychain: PasscodeStorage {
              kSecAttrSynchronizable as String: false
          ]
          #if !os(macOS)
@@ -99,7 +140,7 @@ index 549dd26c..ad1ef0fc 100644
          #endif
          return query
      }
-@@ -134,7 +168,7 @@ final class PasscodeKeychain: PasscodeStorage {
+@@ -134,7 +202,7 @@ final class PasscodeKeychain: PasscodeStorage {
          #if os(macOS)
          return PasscodeKeychainScope.service(service, environment: self.environment)
          #else
@@ -1092,7 +1133,7 @@ index d2f3c173..1a718cb8 100644
          entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.width, isWidth: true, inRussian: inRussian), title: inRussian ? "Ширина нижней панели" : "Bottom Bar Width"))
          entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.height, isWidth: false, inRussian: inRussian), title: inRussian ? "Высота нижней панели" : "Bottom Bar Height"))
 diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
-index 4bcac404..31a4f9b8 100644
+index 4bcac404..5f092aca 100644
 --- a/submodules/TelegramUI/Sources/AppDelegate.swift
 +++ b/submodules/TelegramUI/Sources/AppDelegate.swift
 @@ -306,11 +306,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
@@ -1118,7 +1159,7 @@ index 4bcac404..31a4f9b8 100644
          
      func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
          precondition(!testIsLaunched)
-@@ -565,10 +563,20 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -565,10 +563,25 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
          
          let baseAppBundleId = Bundle.main.bundleIdentifier!
          let appGroupName = "group.\(baseAppBundleId)"
@@ -1135,14 +1176,19 @@ index 4bcac404..31a4f9b8 100644
 +            })
 +            try PasscodeEnvironment.shared.validateAppLocalKeychainAccess()
 +        } catch {
-+            self.startupStorageError = "LendicGram could not open its private keychain. Check that the signed app is entitled to its own keychain access group."
-+            os_log("Application launch stopped because the keychain is unavailable", log: lendicGramLaunchLog, type: .error)
++            if case let PasscodeError.keychain(status) = error {
++                self.startupStorageError = "LendicGram could not open its private keychain (OSStatus \(status))."
++                os_log("Application launch stopped because the keychain is unavailable (OSStatus %{public}d)", log: lendicGramLaunchLog, type: .error, status)
++            } else {
++                self.startupStorageError = "LendicGram could not identify its private keychain."
++                os_log("Application launch stopped because the private keychain could not be identified", log: lendicGramLaunchLog, type: .error)
++            }
 +            return true
 +        }
          
          let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
          self.buildConfig = buildConfig
-@@ -691,12 +699,30 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -691,12 +704,30 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
              networkEngineFactory: RustNetworkEngineFactory()
          )
          
@@ -1176,7 +1222,7 @@ index 4bcac404..31a4f9b8 100644
          
          var isDebugConfiguration = false
          #if DEBUG
-@@ -717,14 +743,22 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -717,14 +748,22 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
  
          let rootPath: String
          if isUITest {
@@ -1204,7 +1250,7 @@ index 4bcac404..31a4f9b8 100644
          }
          
          let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-@@ -847,7 +881,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -847,7 +886,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
              |> distinctUntilChanged
          )
          
@@ -1213,7 +1259,7 @@ index 4bcac404..31a4f9b8 100644
              var parsedUrl = URL(string: url)
              if let parsed = parsedUrl {
                  if parsed.scheme == nil || parsed.scheme!.isEmpty {
-@@ -1121,7 +1155,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -1121,7 +1160,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
          |> mapToSignal { [self] accountManager, initialPresentationDataAndSettings -> Signal<(SharedApplicationContext, LoggingSettings), NoError> in
              self.mainWindow?.hostView.containerView.backgroundColor =  initialPresentationDataAndSettings.presentationData.theme.chatList.backgroundColor
              
@@ -1222,7 +1268,7 @@ index 4bcac404..31a4f9b8 100644
              
              let presentationDataPromise = Promise<PresentationData>()
              let appLockContext = AppLockContextImpl(rootPath: rootPath, window: self.mainWindow!, rootController: self.window?.rootViewController, applicationBindings: applicationBindings, accountManager: accountManager, presentationDataSignal: presentationDataPromise.get(), lockIconInitialFrame: {
-@@ -1906,10 +1940,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -1906,10 +1945,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
          self.window?.makeKeyAndVisible()
          os_log("Application window attached", log: lendicGramLaunchLog, type: .default)
  
