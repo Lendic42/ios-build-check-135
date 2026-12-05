@@ -25,7 +25,7 @@ index 63039ccf..30d4a6d4 100644
                  if canReset && isFreshInstallation {
                      try resetLocalSecrets?()
 diff --git a/submodules/PasscodeCore/Sources/Passcode.swift b/submodules/PasscodeCore/Sources/Passcode.swift
-index 549dd26c..1b597cdf 100644
+index 549dd26c..0fad6ce1 100644
 --- a/submodules/PasscodeCore/Sources/Passcode.swift
 +++ b/submodules/PasscodeCore/Sources/Passcode.swift
 @@ -14,12 +14,14 @@ public struct PasscodeConfiguration: Equatable, Sendable {
@@ -44,7 +44,24 @@ index 549dd26c..1b597cdf 100644
      }
  }
  
-@@ -52,6 +54,7 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+@@ -30,9 +32,14 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+     private var configuration: PasscodeConfiguration?
+     private var resolvePrivateAccessGroup: (() -> String?)?
+     private var resolvedPrivateAccessGroup: String?
++    private var appLocalProtectionReady = false
++    private var appLocalProtectionKey: Data?
++    private var appLocalServiceScope = ""
+ 
+-    init() {
+-        
++    private let resolveLocalAccessGroup: () throws -> String
++
++    init(resolveLocalAccessGroup: @escaping () throws -> String = { try PasscodeEnvironment.resolveDefaultPrivateAccessGroup() }) {
++        self.resolveLocalAccessGroup = resolveLocalAccessGroup
+     }
+ 
+     public func configure(_ configuration: PasscodeConfiguration, privateAccessGroup: (() -> String?)? = nil) throws {
+@@ -52,6 +59,7 @@ public final class PasscodeEnvironment: @unchecked Sendable {
              return
          }
          guard configuration.processRole != .mainApp || privateAccessGroup != nil else { throw PasscodeError.unavailable }
@@ -52,7 +69,7 @@ index 549dd26c..1b597cdf 100644
          self.configuration = configuration
          self.resolvePrivateAccessGroup = privateAccessGroup
      }
-@@ -69,6 +72,66 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+@@ -69,6 +77,120 @@ public final class PasscodeEnvironment: @unchecked Sendable {
          return self.configuration?.processRole == .mainApp
      }
  
@@ -63,7 +80,66 @@ index 549dd26c..1b597cdf 100644
 +    }
 +
 +    public func appLocalService(_ service: String) -> String {
-+        return self.usesAppLocalKeychain ? "org.lendicgram.local/" + service : service
++        self.mutex.lock()
++        defer { self.mutex.unlock() }
++        guard self.configuration?.usesAppLocalKeychain == true else { return service }
++        return "org.lendicgram.local/" + self.appLocalServiceScope + service
++    }
++
++    @available(macOS 10.15, *)
++    public func prepareAppLocalKeychainProtection(root: URL) throws {
++        guard self.usesAppLocalKeychain else { return }
++        let group = try self.privateAccessGroup()
++        self.mutex.lock()
++        defer { self.mutex.unlock() }
++        guard !self.appLocalProtectionReady, let configuration = self.configuration else {
++            throw PasscodeError.unavailable
++        }
++        let bundleId = configuration.appGroupIdentifier.dropFirst("group.".count)
++        let requiresProtection = group.hasPrefix("group.") || !group.hasSuffix("." + bundleId)
++        // The authorized default group can be shared. The key stays in the app sandbox.
++        let file = root.appendingPathComponent("private-keychain-binding")
++        let material: Data?
++        do {
++            material = try Data(contentsOf: file)
++        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
++            if requiresProtection {
++                guard !FileManager.default.fileExists(atPath: root.appendingPathComponent("accounts-metadata").path) else {
++                    throw PasscodeError.unavailable
++                }
++                let generated = try PasscodeCrypto.random(48)
++                try generated.write(to: file, options: [.atomic, .completeFileProtection])
++                material = generated
++            } else {
++                material = nil
++            }
++        }
++        if let material {
++            guard material.count == 48 else { throw PasscodeError.corrupted }
++            self.appLocalProtectionKey = Data(material.prefix(32))
++            self.appLocalServiceScope = Data(material.suffix(16)).base64EncodedString() + "/"
++        }
++        self.appLocalProtectionReady = true
++    }
++
++    @available(macOS 10.15, *)
++    public func protectAppLocalKeychainValue(_ data: Data, service: String, account: String) throws -> Data {
++        guard let key = try self.appLocalProtectionKeyIfNeeded() else { return data }
++        return try PasscodeCrypto.seal(data, key: key, context: "keychain-v1:\(service.utf8.count):\(service)\(account)")
++    }
++
++    @available(macOS 10.15, *)
++    public func unprotectAppLocalKeychainValue(_ data: Data, service: String, account: String) throws -> Data {
++        guard let key = try self.appLocalProtectionKeyIfNeeded() else { return data }
++        return try PasscodeCrypto.open(data, key: key, context: "keychain-v1:\(service.utf8.count):\(service)\(account)")
++    }
++
++    private func appLocalProtectionKeyIfNeeded() throws -> Data? {
++        self.mutex.lock()
++        defer { self.mutex.unlock() }
++        guard self.configuration?.usesAppLocalKeychain == true else { return nil }
++        guard self.appLocalProtectionReady else { throw PasscodeError.unavailable }
++        return self.appLocalProtectionKey
 +    }
 +
 +    public func accountAccessGroup() throws -> String {
@@ -79,7 +155,6 @@ index 549dd26c..1b597cdf 100644
 +    }
 +
 +    static func resolveDefaultPrivateAccessGroup(
-+        appGroupIdentifier: String,
 +        add: ([String: Any]) -> (OSStatus, [String: Any]?) = { attributes in
 +            var item: CFTypeRef?
 +            let status = SecItemAdd(attributes as CFDictionary, &item)
@@ -108,30 +183,26 @@ index 549dd26c..1b597cdf 100644
 +        }
 +        let deletionStatus = delete(deletion)
 +        guard deletionStatus == errSecSuccess else { throw PasscodeError.keychain(deletionStatus) }
-+        guard let group,
-+              !group.hasPrefix("group."),
-+              group.hasSuffix("." + appGroupIdentifier.dropFirst("group.".count)) else {
-+            throw PasscodeError.unavailable
-+        }
++        guard let group, !group.isEmpty else { throw PasscodeError.unavailable }
 +        return group
 +    }
 +
      public func sharedAccessGroup() throws -> String {
          self.mutex.lock()
          defer { self.mutex.unlock() }
-@@ -91,6 +154,11 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+@@ -91,6 +213,11 @@ public final class PasscodeEnvironment: @unchecked Sendable {
          defer { self.mutex.unlock() }
          guard let configuration = self.configuration, configuration.processRole == .mainApp else { throw PasscodeError.unavailable }
          if let group = self.resolvedPrivateAccessGroup { return group }
 +        if configuration.usesAppLocalKeychain {
-+            let group = try Self.resolveDefaultPrivateAccessGroup(appGroupIdentifier: configuration.appGroupIdentifier)
++            let group = try self.resolveLocalAccessGroup()
 +            self.resolvedPrivateAccessGroup = group
 +            return group
 +        }
          guard let group = self.resolvePrivateAccessGroup?(), !group.isEmpty else {
              throw PasscodeError.unavailable
          }
-@@ -124,7 +192,7 @@ final class PasscodeKeychain: PasscodeStorage {
+@@ -124,7 +251,7 @@ final class PasscodeKeychain: PasscodeStorage {
              kSecAttrSynchronizable as String: false
          ]
          #if !os(macOS)
@@ -140,7 +211,7 @@ index 549dd26c..1b597cdf 100644
          #endif
          return query
      }
-@@ -134,7 +202,7 @@ final class PasscodeKeychain: PasscodeStorage {
+@@ -134,7 +261,7 @@ final class PasscodeKeychain: PasscodeStorage {
          #if os(macOS)
          return PasscodeKeychainScope.service(service, environment: self.environment)
          #else
@@ -149,6 +220,32 @@ index 549dd26c..1b597cdf 100644
          #endif
      }
  
+@@ -160,7 +287,7 @@ final class PasscodeKeychain: PasscodeStorage {
+         if status == errSecItemNotFound { return nil }
+         if status == errSecUserCanceled { throw PasscodeError.cancelled }
+         guard status == errSecSuccess, let data = result as? Data else { throw PasscodeError.keychain(status) }
+-        return data
++        return try self.environment.unprotectAppLocalKeychainValue(data, service: self.service(account), account: account)
+     }
+ 
+     #if os(macOS)
+@@ -185,13 +312,14 @@ final class PasscodeKeychain: PasscodeStorage {
+ 
+     func write(_ data: Data, account: String, biometric: Bool = false) throws {
+         let query = try self.query(account)
++        let storedData = try self.environment.protectAppLocalKeychainValue(data, service: self.service(account), account: account)
+         if !biometric {
+-            let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
++            let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: storedData] as CFDictionary)
+             if status == errSecSuccess { return }
+             guard status == errSecItemNotFound else { throw PasscodeError.keychain(status) }
+         }
+         var insert = query
+-        insert[kSecValueData as String] = data
++        insert[kSecValueData as String] = storedData
+         if biometric {
+             var error: Unmanaged<CFError>?
+             guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, &error) else {
 diff --git a/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift b/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift
 new file mode 100644
 index 00000000..a14296fe
@@ -1133,7 +1230,7 @@ index d2f3c173..1a718cb8 100644
          entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.width, isWidth: true, inRussian: inRussian), title: inRussian ? "Ширина нижней панели" : "Bottom Bar Width"))
          entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.height, isWidth: false, inRussian: inRussian), title: inRussian ? "Высота нижней панели" : "Bottom Bar Height"))
 diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
-index 4bcac404..5f092aca 100644
+index 4bcac404..d585c99f 100644
 --- a/submodules/TelegramUI/Sources/AppDelegate.swift
 +++ b/submodules/TelegramUI/Sources/AppDelegate.swift
 @@ -306,11 +306,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
@@ -1222,7 +1319,7 @@ index 4bcac404..5f092aca 100644
          
          var isDebugConfiguration = false
          #if DEBUG
-@@ -717,14 +748,22 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -717,14 +748,23 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
  
          let rootPath: String
          if isUITest {
@@ -1240,8 +1337,9 @@ index 4bcac404..5f092aca 100644
 +        if usesAppLocalStorage {
 +            do {
 +                try FileManager.default.createDirectory(atPath: rootPath, withIntermediateDirectories: true)
++                try PasscodeEnvironment.shared.prepareAppLocalKeychainProtection(root: URL(fileURLWithPath: rootPath, isDirectory: true))
 +            } catch {
-+                self.startupStorageError = "LendicGram could not create its private data folder."
++                self.startupStorageError = "LendicGram could not prepare its private data or keychain protection."
 +                os_log("Application launch stopped because the private account store is unavailable", log: lendicGramLaunchLog, type: .error)
 +                return true
 +            }
@@ -1250,7 +1348,7 @@ index 4bcac404..5f092aca 100644
          }
          
          let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-@@ -847,7 +886,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -847,7 +887,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
              |> distinctUntilChanged
          )
          
@@ -1259,7 +1357,7 @@ index 4bcac404..5f092aca 100644
              var parsedUrl = URL(string: url)
              if let parsed = parsedUrl {
                  if parsed.scheme == nil || parsed.scheme!.isEmpty {
-@@ -1121,7 +1160,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -1121,7 +1161,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
          |> mapToSignal { [self] accountManager, initialPresentationDataAndSettings -> Signal<(SharedApplicationContext, LoggingSettings), NoError> in
              self.mainWindow?.hostView.containerView.backgroundColor =  initialPresentationDataAndSettings.presentationData.theme.chatList.backgroundColor
              
@@ -1268,7 +1366,7 @@ index 4bcac404..5f092aca 100644
              
              let presentationDataPromise = Promise<PresentationData>()
              let appLockContext = AppLockContextImpl(rootPath: rootPath, window: self.mainWindow!, rootController: self.window?.rootViewController, applicationBindings: applicationBindings, accountManager: accountManager, presentationDataSignal: presentationDataPromise.get(), lockIconInitialFrame: {
-@@ -1906,10 +1945,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+@@ -1906,10 +1946,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
          self.window?.makeKeyAndVisible()
          os_log("Application window attached", log: lendicGramLaunchLog, type: .default)
  
@@ -1318,7 +1416,7 @@ index 3d13bc4d..b8b21d24 100644
              kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll,
              kSecAttrSynchronizable as String: false]
 diff --git a/submodules/WalletContext/Sources/WalletStorage.swift b/submodules/WalletContext/Sources/WalletStorage.swift
-index 41e6828e..151f3ac0 100644
+index 41e6828e..d42d31db 100644
 --- a/submodules/WalletContext/Sources/WalletStorage.swift
 +++ b/submodules/WalletContext/Sources/WalletStorage.swift
 @@ -121,7 +121,7 @@ actor WalletEngineStorage {
@@ -1330,3 +1428,30 @@ index 41e6828e..151f3ac0 100644
          #endif
      }
  
+@@ -586,14 +586,15 @@ actor WalletEngineStorage {
+         guard status == errSecSuccess, let data = item as? Data else {
+             throw WalletEngineStorageError.keychainStatus(status)
+         }
+-        return data
++        return try PasscodeEnvironment.shared.unprotectAppLocalKeychainValue(data, service: service, account: account)
+     }
+ 
+     private func write(_ data: Data, service: String, account: String) throws {
+         let query = try self.baseQuery(service: service, account: account)
++        let storedData = try PasscodeEnvironment.shared.protectAppLocalKeychainValue(data, service: service, account: account)
+         let updateStatus = SecItemUpdate(
+             query as CFDictionary,
+-            [kSecValueData as String: data] as CFDictionary
++            [kSecValueData as String: storedData] as CFDictionary
+         )
+         if updateStatus == errSecSuccess {
+             return
+@@ -603,7 +604,7 @@ actor WalletEngineStorage {
+         }
+         var addQuery = query
+         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+-        addQuery[kSecValueData as String] = data
++        addQuery[kSecValueData as String] = storedData
+         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+         guard addStatus == errSecSuccess else {
+             throw WalletEngineStorageError.keychainStatus(addStatus)
