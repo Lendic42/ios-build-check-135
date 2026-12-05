@@ -1,3 +1,113 @@
+diff --git a/Telegram/BUILD b/Telegram/BUILD
+index 079b109c..c7dc989b 100644
+--- a/Telegram/BUILD
++++ b/Telegram/BUILD
+@@ -1790,6 +1790,8 @@ plist_fragment(
+     <string>{telegram_bundle_id}</string>
+     <key>CFBundleName</key>
+     <string>LendicGram</string>
++    <key>LendicGramAllowsAppLocalStorage</key>
++    <true/>
+     <key>CFBundlePackageType</key>
+     <string>APPL</string>
+     <key>CFBundleSignature</key>
+diff --git a/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift b/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift
+index 63039ccf..30d4a6d4 100644
+--- a/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift
++++ b/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift
+@@ -75,7 +75,7 @@ public func setupAccountManager<Types: AccountManagerTypes>(basePath: String, is
+         removeDatabaseOnError: removeDatabaseOnError,
+         accessChallenge: AccountManagerAccessChallenge(
+             prepare: { isFreshInstallation in
+-                let _ = try PasscodeEnvironment.shared.sharedAccessGroup()
++                let _ = try PasscodeEnvironment.shared.accountAccessGroup()
+                 PasscodeCredentialStore.shared.configureLock(directory: basePath)
+                 if canReset && isFreshInstallation {
+                     try resetLocalSecrets?()
+diff --git a/submodules/PasscodeCore/Sources/Passcode.swift b/submodules/PasscodeCore/Sources/Passcode.swift
+index 549dd26c..ad1ef0fc 100644
+--- a/submodules/PasscodeCore/Sources/Passcode.swift
++++ b/submodules/PasscodeCore/Sources/Passcode.swift
+@@ -14,12 +14,14 @@ public struct PasscodeConfiguration: Equatable, Sendable {
+     public let processRole: ProcessRole
+     public let biometricKeychainService: String?
+     public let keychainScope: String?
++    public let usesAppLocalKeychain: Bool
+ 
+-    public init(appGroupIdentifier: String, processRole: ProcessRole, biometricKeychainService: String? = nil, keychainScope: String? = nil) {
++    public init(appGroupIdentifier: String, processRole: ProcessRole, biometricKeychainService: String? = nil, keychainScope: String? = nil, usesAppLocalKeychain: Bool = false) {
+         self.appGroupIdentifier = appGroupIdentifier
+         self.processRole = processRole
+         self.biometricKeychainService = biometricKeychainService
+         self.keychainScope = keychainScope
++        self.usesAppLocalKeychain = usesAppLocalKeychain
+     }
+ }
+ 
+@@ -52,6 +54,7 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+             return
+         }
+         guard configuration.processRole != .mainApp || privateAccessGroup != nil else { throw PasscodeError.unavailable }
++        guard !configuration.usesAppLocalKeychain || configuration.processRole == .mainApp else { throw PasscodeError.unavailable }
+         self.configuration = configuration
+         self.resolvePrivateAccessGroup = privateAccessGroup
+     }
+@@ -69,6 +72,37 @@ public final class PasscodeEnvironment: @unchecked Sendable {
+         return self.configuration?.processRole == .mainApp
+     }
+ 
++    public var usesAppLocalKeychain: Bool {
++        self.mutex.lock()
++        defer { self.mutex.unlock() }
++        return self.configuration?.usesAppLocalKeychain ?? false
++    }
++
++    public func appLocalService(_ service: String) -> String {
++        return self.usesAppLocalKeychain ? "org.lendicgram.local/" + service : service
++    }
++
++    public func accountAccessGroup() throws -> String {
++        if self.usesAppLocalKeychain {
++            return try self.privateAccessGroup()
++        }
++        return try self.sharedAccessGroup()
++    }
++
++    public func validateAppLocalKeychainAccess() throws {
++        guard self.usesAppLocalKeychain else { return }
++        let query: [String: Any] = [
++            kSecClass as String: kSecClassGenericPassword,
++            kSecAttrAccessGroup as String: try self.privateAccessGroup(),
++            kSecAttrService as String: self.appLocalService("startup"),
++            kSecMatchLimit as String: kSecMatchLimitOne
++        ]
++        let status = SecItemCopyMatching(query as CFDictionary, nil)
++        guard status == errSecSuccess || status == errSecItemNotFound else {
++            throw PasscodeError.keychain(status)
++        }
++    }
++
+     public func sharedAccessGroup() throws -> String {
+         self.mutex.lock()
+         defer { self.mutex.unlock() }
+@@ -124,7 +158,7 @@ final class PasscodeKeychain: PasscodeStorage {
+             kSecAttrSynchronizable as String: false
+         ]
+         #if !os(macOS)
+-        query[kSecAttrAccessGroup as String] = try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()
++        query[kSecAttrAccessGroup as String] = try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.accountAccessGroup()
+         #endif
+         return query
+     }
+@@ -134,7 +168,7 @@ final class PasscodeKeychain: PasscodeStorage {
+         #if os(macOS)
+         return PasscodeKeychainScope.service(service, environment: self.environment)
+         #else
+-        return service
++        return self.environment.appLocalService(service)
+         #endif
+     }
+ 
 diff --git a/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift b/submodules/TelegramPresentationData/Sources/ProfileDetailsSettings.swift
 new file mode 100644
 index 00000000..a14296fe
@@ -981,3 +1091,196 @@ index d2f3c173..1a718cb8 100644
          entries.append(LendicGramSettingsEntry(content: .surface(glassSettings.0, inRussian: inRussian), title: inRussian ? "Фон сообщений" : "Message Background"))
          entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.width, isWidth: true, inRussian: inRussian), title: inRussian ? "Ширина нижней панели" : "Bottom Bar Width"))
          entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.height, isWidth: false, inRussian: inRussian), title: inRussian ? "Высота нижней панели" : "Bottom Bar Height"))
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 4bcac404..31a4f9b8 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -306,11 +306,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             return existingSession
+         }
+         
+-        let baseAppBundleId = Bundle.main.bundleIdentifier!
+-        let appGroupName = "group.\(baseAppBundleId)"
+-
+         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
+-        configuration.sharedContainerIdentifier = appGroupName
++        configuration.sharedContainerIdentifier = self.backgroundSessionSharedContainerIdentifier
+         configuration.isDiscretionary = false
+         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+         self.urlSessions.append(session)
+@@ -340,7 +337,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+     private let regularDeviceToken = Promise<Data?>(nil)
+     
+     private var recaptchaClientsBySiteKey: [String: Promise<RecaptchaClient>] = [:]
+-    private var appGroupUnavailableAtLaunch = false
++    private var startupStorageError: String?
++    private var backgroundSessionSharedContainerIdentifier: String?
+         
+     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+         precondition(!testIsLaunched)
+@@ -565,10 +563,20 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         
+         let baseAppBundleId = Bundle.main.bundleIdentifier!
+         let appGroupName = "group.\(baseAppBundleId)"
+-        try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
+-            BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+-        })
+         let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
++        let allowsAppLocalStorage = Bundle.main.object(forInfoDictionaryKey: "LendicGramAllowsAppLocalStorage") as? Bool == true
++        let usesAppLocalStorage = maybeAppGroupUrl == nil && allowsAppLocalStorage
++        self.backgroundSessionSharedContainerIdentifier = maybeAppGroupUrl.map { _ in appGroupName }
++        do {
++            try PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService, usesAppLocalKeychain: usesAppLocalStorage), privateAccessGroup: {
++                BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
++            })
++            try PasscodeEnvironment.shared.validateAppLocalKeychainAccess()
++        } catch {
++            self.startupStorageError = "LendicGram could not open its private keychain. Check that the signed app is entitled to its own keychain access group."
++            os_log("Application launch stopped because the keychain is unavailable", log: lendicGramLaunchLog, type: .error)
++            return true
++        }
+         
+         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
+         self.buildConfig = buildConfig
+@@ -691,12 +699,30 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             networkEngineFactory: RustNetworkEngineFactory()
+         )
+         
+-        guard let appGroupUrl = maybeAppGroupUrl else {
+-            self.appGroupUnavailableAtLaunch = true
++        let storageBaseUrl: URL
++        if let appGroupUrl = maybeAppGroupUrl {
++            storageBaseUrl = appGroupUrl
++            os_log("App Group container opened", log: lendicGramLaunchLog, type: .default)
++        } else if usesAppLocalStorage {
++            do {
++                let applicationSupportUrl = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
++                var localStorage = applicationSupportUrl.appendingPathComponent("LendicGramAppLocal", isDirectory: true)
++                try FileManager.default.createDirectory(at: localStorage, withIntermediateDirectories: true)
++                var values = URLResourceValues()
++                values.isExcludedFromBackup = true
++                try localStorage.setResourceValues(values)
++                storageBaseUrl = localStorage
++                os_log("App-local data storage opened", log: lendicGramLaunchLog, type: .default)
++            } catch {
++                self.startupStorageError = "LendicGram could not open its private data folder."
++                os_log("Application launch stopped because the private data folder is unavailable", log: lendicGramLaunchLog, type: .error)
++                return true
++            }
++        } else {
++            self.startupStorageError = "The App Group container is unavailable. Check that the signed app has an App Group matching its bundle identifier."
+             os_log("Application launch stopped because the App Group container is unavailable", log: lendicGramLaunchLog, type: .error)
+             return true
+         }
+-        os_log("App Group container opened", log: lendicGramLaunchLog, type: .default)
+         
+         var isDebugConfiguration = false
+         #if DEBUG
+@@ -717,14 +743,22 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+ 
+         let rootPath: String
+         if isUITest {
+-            let testDataPath = appGroupUrl.path + "/telegram-ui-tests-data"
++            let testDataPath = storageBaseUrl.path + "/telegram-ui-tests-data"
+             let _ = try? FileManager.default.removeItem(atPath: testDataPath)
+             rootPath = rootPathForBasePath(testDataPath)
+         } else {
+-            rootPath = rootPathForBasePath(appGroupUrl.path)
+-        }
+-        if !isUITest {
+-            performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
++            rootPath = rootPathForBasePath(storageBaseUrl.path)
++        }
++        if usesAppLocalStorage {
++            do {
++                try FileManager.default.createDirectory(atPath: rootPath, withIntermediateDirectories: true)
++            } catch {
++                self.startupStorageError = "LendicGram could not create its private data folder."
++                os_log("Application launch stopped because the private account store is unavailable", log: lendicGramLaunchLog, type: .error)
++                return true
++            }
++        } else if !isUITest {
++            performAppGroupUpgrades(appGroupPath: storageBaseUrl.path, rootPath: rootPath)
+         }
+         
+         let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
+@@ -847,7 +881,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             |> distinctUntilChanged
+         )
+         
+-        let applicationBindings = TelegramApplicationBindings(isMainApp: true, appBundleId: baseAppBundleId, appBuildType: buildConfig.isAppStoreBuild ? .public : .internal, containerPath: appGroupUrl.path, appSpecificScheme: buildConfig.appSpecificUrlScheme, openUrl: { url in
++        let applicationBindings = TelegramApplicationBindings(isMainApp: true, appBundleId: baseAppBundleId, appBuildType: buildConfig.isAppStoreBuild ? .public : .internal, containerPath: storageBaseUrl.path, appSpecificScheme: buildConfig.appSpecificUrlScheme, openUrl: { url in
+             var parsedUrl = URL(string: url)
+             if let parsed = parsedUrl {
+                 if parsed.scheme == nil || parsed.scheme!.isEmpty {
+@@ -1121,7 +1155,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         |> mapToSignal { [self] accountManager, initialPresentationDataAndSettings -> Signal<(SharedApplicationContext, LoggingSettings), NoError> in
+             self.mainWindow?.hostView.containerView.backgroundColor =  initialPresentationDataAndSettings.presentationData.theme.chatList.backgroundColor
+             
+-            let legacyBasePath = appGroupUrl.path
++            let legacyBasePath = storageBaseUrl.path
+             
+             let presentationDataPromise = Promise<PresentationData>()
+             let appLockContext = AppLockContextImpl(rootPath: rootPath, window: self.mainWindow!, rootController: self.window?.rootViewController, applicationBindings: applicationBindings, accountManager: accountManager, presentationDataSignal: presentationDataPromise.get(), lockIconInitialFrame: {
+@@ -1906,10 +1940,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         self.window?.makeKeyAndVisible()
+         os_log("Application window attached", log: lendicGramLaunchLog, type: .default)
+ 
+-        if self.appGroupUnavailableAtLaunch {
++        if let startupStorageError = self.startupStorageError {
+             let alert = UIAlertController(
+                 title: "LendicGram",
+-                message: "The App Group container is unavailable. Check that the signed app has an App Group matching its bundle identifier.",
++                message: startupStorageError,
+                 preferredStyle: .alert
+             )
+             DispatchQueue.main.async { [weak self] in
+diff --git a/submodules/WalletContext/Sources/WalletSecurity.swift b/submodules/WalletContext/Sources/WalletSecurity.swift
+index 3d13bc4d..b8b21d24 100644
+--- a/submodules/WalletContext/Sources/WalletSecurity.swift
++++ b/submodules/WalletContext/Sources/WalletSecurity.swift
+@@ -66,11 +66,11 @@ enum WalletVault {
+ 
+     static func service(namespace: String) -> String { self.envelopeServicePrefix + namespace }
+ 
+-    static func keychainAccessGroup() throws -> String? {
++    static func keychainAccessGroup(environment: PasscodeEnvironment = .shared) throws -> String? {
+         #if os(macOS)
+         return nil
+         #else
+-        return try PasscodeEnvironment.shared.privateAccessGroup()
++        return try environment.privateAccessGroup()
+         #endif
+     }
+ 
+@@ -99,7 +99,7 @@ enum WalletVault {
+         #if os(macOS)
+         return PasscodeKeychainScope.service(self.unscopedServicePrefix, environment: environment)
+         #else
+-        return self.unscopedServicePrefix
++        return environment.appLocalService(self.unscopedServicePrefix)
+         #endif
+     }
+ 
+@@ -112,7 +112,7 @@ enum WalletVault {
+     }
+ 
+     static func removeAll(environment: PasscodeEnvironment, readAttributes: ([String: Any]) -> (OSStatus, CFTypeRef?), delete: ([String: Any]) -> OSStatus) throws {
+-        let group = try self.keychainAccessGroup()
++        let group = try self.keychainAccessGroup(environment: environment)
+         var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+             kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll,
+             kSecAttrSynchronizable as String: false]
+diff --git a/submodules/WalletContext/Sources/WalletStorage.swift b/submodules/WalletContext/Sources/WalletStorage.swift
+index 41e6828e..151f3ac0 100644
+--- a/submodules/WalletContext/Sources/WalletStorage.swift
++++ b/submodules/WalletContext/Sources/WalletStorage.swift
+@@ -121,7 +121,7 @@ actor WalletEngineStorage {
+         #if os(macOS)
+         return PasscodeKeychainScope.service(service)
+         #else
+-        return service
++        return PasscodeEnvironment.shared.appLocalService(service)
+         #endif
+     }
+ 
