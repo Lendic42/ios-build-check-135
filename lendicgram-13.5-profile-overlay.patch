@@ -93,6 +93,50 @@ index 00000000..b596108d
 +        return parts.joined(separator: " • ")
 +    }
 +}
+diff --git a/submodules/TelegramPresentationData/Sources/SettingsMenuVisibility.swift b/submodules/TelegramPresentationData/Sources/SettingsMenuVisibility.swift
+new file mode 100644
+index 00000000..a38cb0d4
+--- /dev/null
++++ b/submodules/TelegramPresentationData/Sources/SettingsMenuVisibility.swift
+@@ -0,0 +1,38 @@
++import Foundation
++import SwiftSignalKit
++
++public enum SettingsMenuVisibility {
++    public enum Item: Int32, CaseIterable {
++        case myProfile = 0
++        case savedMessages = 1
++        case recentCalls = 2
++        case chatFolders = 3
++        case appearance = 4
++        case powerSaving = 5
++        case language = 6
++        case tips = 7
++    }
++
++    private static let key = "ProfileDisplay.hiddenRootSettingsRows"
++    private static let updates = ValuePromise(SettingsMenuVisibility.hiddenItems, ignoreRepeated: true)
++
++    public static var hiddenItems: Set<Item> {
++        let values = UserDefaults.standard.array(forKey: self.key) as? [Int32] ?? []
++        return Set(values.compactMap(Item.init(rawValue:)))
++    }
++
++    public static var signal: Signal<Set<Item>, NoError> {
++        return self.updates.get()
++    }
++
++    public static func setVisible(_ item: Item, _ visible: Bool) {
++        var items = self.hiddenItems
++        if visible {
++            items.remove(item)
++        } else {
++            items.insert(item)
++        }
++        UserDefaults.standard.set(items.map(\.rawValue).sorted(), forKey: self.key)
++        self.updates.set(items)
++    }
++}
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift
 index 851047ae..9e50f0ac 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/ListItems/PeerInfoScreenCommentItem.swift
@@ -222,7 +266,7 @@ index 7dcf0dc0..f7a60b6e 100644
              let formattedPhone = formatPhoneNumber(context: context, number: phone)
              let label: String
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
-index 25a03b27..3f495587 100644
+index 25a03b27..a875f4c7 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
 @@ -391,6 +391,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
@@ -267,7 +311,7 @@ index 25a03b27..3f495587 100644
 -                
 +
 +        let profileDisplay = self.isSettings
-+            ? combineLatest(SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal) |> map { $0.1 }
++            ? combineLatest(SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal, SettingsMenuVisibility.signal) |> map { $0.1 }
 +            : ProfileDetailsSettings.signal
 +        self.profileDisplayDisposable = (profileDisplay
 +        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
@@ -300,6 +344,44 @@ index 7a821b3c..b395c51d 100644
                  contentWithBackgroundHeight += itemHeight
              }
              contentHeight += itemHeight
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+index 7fd6dcfb..079112cc 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+@@ -31,6 +31,21 @@ enum SettingsSection: Int, CaseIterable {
+     case support
+ }
+ 
++private extension SettingsMenuVisibility.Item {
++    var legacyRow: (SettingsSection, AnyHashable) {
++        switch self {
++        case .myProfile: return (.myProfile, 0)
++        case .savedMessages: return (.shortcuts, 1)
++        case .recentCalls: return (.shortcuts, 2)
++        case .chatFolders: return (.shortcuts, 4)
++        case .appearance: return (.advanced, 3)
++        case .powerSaving: return (.advanced, 6)
++        case .language: return (.advanced, 4)
++        case .tips: return (.support, 2)
++        }
++    }
++}
++
+ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentationData: PresentationData, interaction: PeerInfoInteraction, isExpanded: Bool) -> [(AnyHashable, [PeerInfoScreenItem])] {
+     guard let data = data else {
+         return []
+@@ -370,6 +385,11 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
+         interaction.openSettings(.tips)
+     }))
+     
++    for item in SettingsMenuVisibility.hiddenItems {
++        let (section, id) = item.legacyRow
++        items[section]?.removeAll { $0.id == id }
++    }
++
+     var result: [(AnyHashable, [PeerInfoScreenItem])] = []
+     for section in SettingsSection.allCases {
+         if let sectionItems = items[section], !sectionItems.isEmpty {
 diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift
 index 91b084cd..1237e2a4 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/ProfileModel/Sources/ProfileAction.swift
@@ -543,8 +625,67 @@ index c1d9806f..1dd72cf5 100644
              actions.append(ContextMenuAction(content: .text(title: presentationData.strings.Settings_CopyPhoneNumber, accessibilityLabel: presentationData.strings.Settings_CopyPhoneNumber), action: { [weak self] in
                  guard let self else {
                      return
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
+index b34aa90b..ada77655 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsRowViews.swift
+@@ -31,6 +31,22 @@ struct SettingsCardRows {
+     var accountMenus: [String: AccountRecordId]
+ }
+ 
++extension SettingsRow {
++    var visibilityItem: SettingsMenuVisibility.Item? {
++        switch self {
++        case .myProfile: return .myProfile
++        case .savedMessages: return .savedMessages
++        case .recentCalls: return .recentCalls
++        case .chatFolders: return .chatFolders
++        case .appearance: return .appearance
++        case .powerSaving: return .powerSaving
++        case .language: return .language
++        case .features: return .tips
++        default: return nil
++        }
++    }
++}
++
+ enum SettingsRowBuilder {
+     /// Today's balance label (Money, Stars, TON): the list font, the fraction smaller, the secondary colour.
+     static func balanceText(_ formatted: String, fontSize: CGFloat, color: UIColor, dateTimeFormat: PresentationDateTimeFormat) -> NSAttributedString {
+@@ -51,7 +67,7 @@ enum SettingsRowBuilder {
+         return balanceText(formatted, fontSize: fontSize, color: color, dateTimeFormat: dateTimeFormat)
+     }
+ 
+-    static func build(sections model: [(section: SettingsSection, rows: [SettingsRow])], data: PeerInfoScreenData, context: AccountContext, presentationData: PresentationData, rowsContext c: ProfileBotRowsContext, botIcons: [EnginePeer.Id: UIImage], openFaq: @escaping (String) -> Void, accountInteraction: (AccountRecordId) -> ProfileMemberRowContent.ItemInteraction?, contents: inout [String: ProfileInfoRowCustomContent]) -> SettingsCardRows {
++    static func build(sections model: [(section: SettingsSection, rows: [SettingsRow])], hiddenMenuItems: Set<SettingsMenuVisibility.Item>, data: PeerInfoScreenData, context: AccountContext, presentationData: PresentationData, rowsContext c: ProfileBotRowsContext, botIcons: [EnginePeer.Id: UIImage], openFaq: @escaping (String) -> Void, accountInteraction: (AccountRecordId) -> ProfileMemberRowContent.ItemInteraction?, contents: inout [String: ProfileInfoRowCustomContent]) -> SettingsCardRows {
+         let strings = presentationData.strings
+         let theme = c.theme
+         let dateTimeFormat = presentationData.dateTimeFormat
+@@ -82,6 +98,13 @@ enum SettingsRowBuilder {
+         for (section, rows) in model {
+             var cardRows: [ProfileInfoCardView.Row] = []
+             for row in rows {
++                if case .appearance = row {
++                    let icon = UIImage(systemName: "slider.horizontal.3")?.withTintColor(theme.list.itemAccentColor, renderingMode: .alwaysOriginal)
++                    cardRows.append(disclosure("lendicGram", icon: icon, title: "LendicGram", destination: .lendicGram))
++                }
++                if let item = row.visibilityItem, hiddenMenuItems.contains(item) {
++                    continue
++                }
+                 switch row {
+                 case let .setEmojiStatus(hasStatus):
+                     cardRows.append(action("edit.emojiStatus", title: hasStatus ? strings.PeerInfo_ChangeEmojiStatus : strings.PeerInfo_SetEmojiStatus, image: UIImage(bundleImageName: hasStatus ? "Settings/EditEmojiStatus" : "Settings/SetEmojiStatus"), destination: .emojiStatus))
+@@ -214,8 +237,6 @@ enum SettingsRowBuilder {
+                 case .dataAndStorage:
+                     cardRows.append(disclosure("dataAndStorage", icon: PresentationResourcesSettings.dataAndStorage, title: strings.Settings_ChatSettings, destination: .dataAndStorage))
+                 case .appearance:
+-                    let lendicGramIcon = UIImage(systemName: "slider.horizontal.3")?.withTintColor(theme.list.itemAccentColor, renderingMode: .alwaysOriginal)
+-                    cardRows.append(disclosure("lendicGram", icon: lendicGramIcon, title: "LendicGram", destination: .lendicGram))
+                     cardRows.append(disclosure("appearance", icon: PresentationResourcesSettings.appearance, title: strings.Settings_Appearance, destination: .appearance))
+                 case let .powerSaving(isOn):
+                     cardRows.append(disclosure("powerSaving", icon: PresentationResourcesSettings.powerSaving, title: strings.Settings_PowerSaving, value: .text(isOn ? strings.Settings_PowerSavingOn : strings.Settings_PowerSavingOff), destination: .powerSaving))
 diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
-index e7cec918..5a49bfbf 100644
+index e7cec918..eb4e973d 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
 +++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreen.swift
 @@ -142,7 +142,7 @@ public final class SettingsScreen: ViewControllerComponentContainer, PeerInfoScr
@@ -562,8 +703,8 @@ index e7cec918..5a49bfbf 100644
          let data = peerInfoScreenSettingsData(context: context, peerId: self.peerId, accountsAndPeers: self.accountsAndPeers.get() |> map { $0.1 }, activeSessionsContextAndCount: self.activeSessionsContextAndCount.get(), notificationExceptions: self.notificationExceptions.get(), privacySettings: self.privacySettings.get(), archivedStickerPacks: self.archivedPacks.get(), hasPassport: hasPassport, starsContext: self.starsContext, tonContext: self.tonContext)
 -        self.dataDisposable = (combineLatest(queue: .mainQueue(), data, context.sharedContext.presentationData)
 -        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData in
-+        self.dataDisposable = (combineLatest(queue: .mainQueue(), data, context.sharedContext.presentationData, SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal)
-+        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData, hidesPhone, profileDetails in
++        self.dataDisposable = (combineLatest(queue: .mainQueue(), data, context.sharedContext.presentationData, SettingsHeaderPhoneSettings.signal, ProfileDetailsSettings.signal, SettingsMenuVisibility.signal)
++        |> deliverOnMainQueue).startStrict(next: { [weak self] data, presentationData, hidesPhone, profileDetails, hiddenMenuItems in
              guard let self else {
                  return
              }
@@ -572,37 +713,39 @@ index e7cec918..5a49bfbf 100644
                  self.navigationItem.backBarButtonItem = UIBarButtonItem(title: presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
              }
 -            self.updateComponent(component: AnyComponent(SettingsScreenComponent(context: context, data: data, presentationData: presentationData)), transition: transition)
-+            self.updateComponent(component: AnyComponent(SettingsScreenComponent(context: context, data: data, presentationData: presentationData, hidesPhone: hidesPhone, profileDetails: profileDetails)), transition: transition)
++            self.updateComponent(component: AnyComponent(SettingsScreenComponent(context: context, data: data, presentationData: presentationData, hidesPhone: hidesPhone, profileDetails: profileDetails, hiddenMenuItems: hiddenMenuItems)), transition: transition)
              // Today's `ready`: on the first data, so a tab switch waits for the filled page.
              if !self.didSetReady {
                  self.didSetReady = true
 diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
-index 7fc6ee30..508bb549 100644
+index 7fc6ee30..d61d2b86 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
 +++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Settings/SettingsScreenComponent.swift
-@@ -28,15 +28,19 @@ final class SettingsScreenComponent: Component {
+@@ -28,15 +28,21 @@ final class SettingsScreenComponent: Component {
      let context: AccountContext
      let data: PeerInfoScreenData?
      let presentationData: PresentationData
 +    let hidesPhone: Bool
 +    let profileDetails: ProfileDetailsSettings
++    let hiddenMenuItems: Set<SettingsMenuVisibility.Item>
  
 -    init(context: AccountContext, data: PeerInfoScreenData?, presentationData: PresentationData) {
-+    init(context: AccountContext, data: PeerInfoScreenData?, presentationData: PresentationData, hidesPhone: Bool, profileDetails: ProfileDetailsSettings = .current) {
++    init(context: AccountContext, data: PeerInfoScreenData?, presentationData: PresentationData, hidesPhone: Bool, profileDetails: ProfileDetailsSettings = .current, hiddenMenuItems: Set<SettingsMenuVisibility.Item> = SettingsMenuVisibility.hiddenItems) {
          self.context = context
          self.data = data
          self.presentationData = presentationData
 +        self.hidesPhone = hidesPhone
 +        self.profileDetails = profileDetails
++        self.hiddenMenuItems = hiddenMenuItems
      }
  
      static func ==(lhs: SettingsScreenComponent, rhs: SettingsScreenComponent) -> Bool {
 -        return lhs.context === rhs.context && lhs.data === rhs.data && lhs.presentationData === rhs.presentationData
-+        return lhs.context === rhs.context && lhs.data === rhs.data && lhs.presentationData === rhs.presentationData && lhs.hidesPhone == rhs.hidesPhone && lhs.profileDetails == rhs.profileDetails
++        return lhs.context === rhs.context && lhs.data === rhs.data && lhs.presentationData === rhs.presentationData && lhs.hidesPhone == rhs.hidesPhone && lhs.profileDetails == rhs.profileDetails && lhs.hiddenMenuItems == rhs.hiddenMenuItems
      }
  
      final class View: UIView, ProfilePageCoreHost {
-@@ -164,20 +168,6 @@ final class SettingsScreenComponent: Component {
+@@ -164,20 +170,6 @@ final class SettingsScreenComponent: Component {
              fatalError("init(coder:) has not been implemented")
          }
  
@@ -623,7 +766,7 @@ index 7fc6ee30..508bb549 100644
  
          func update(component: SettingsScreenComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
              self.isInUpdate = true
-@@ -215,8 +205,16 @@ final class SettingsScreenComponent: Component {
+@@ -215,8 +207,16 @@ final class SettingsScreenComponent: Component {
              let bandMinX = bandInsets.left
              let bandWidth = availableSize.width - bandInsets.left - bandInsets.right
  
@@ -642,8 +785,45 @@ index 7fc6ee30..508bb549 100644
                  core.snapshot = snapshot
                  // The pattern behind the avatar on a coloured page (today's cover).
                  core.updateHeaderPattern(peer: data.peer, isSuspiciousPeer: false)
+@@ -278,7 +278,7 @@ final class SettingsScreenComponent: Component {
+                 var contents = self.rowContents
+                 self.loadBotIcons(data.globalSettings?.bots ?? [], context: component.context)
+                 let logoutTitle = component.presentationData.strings.Settings_Context_Logout
+-                let rows = SettingsRowBuilder.build(sections: settingsSections(settingsFacts(data: data, context: component.context)), data: data, context: component.context, presentationData: component.presentationData, rowsContext: rowsContext, botIcons: self.botIcons, openFaq: { [weak self] anchor in
++                let rows = SettingsRowBuilder.build(sections: settingsSections(settingsFacts(data: data, context: component.context)), hiddenMenuItems: component.hiddenMenuItems, data: data, context: component.context, presentationData: component.presentationData, rowsContext: rowsContext, botIcons: self.botIcons, openFaq: { [weak self] anchor in
+                     self?.controller?.openFaq(anchor: anchor)
+                 }, accountInteraction: { accountId in
+                     // Today's account row's swipe: Log Out, which confirms first.
+diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift
+index 77bf95b0..5f03e7ea 100644
+--- a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift
++++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsCatalog.swift
+@@ -11,6 +11,7 @@ enum LendicGramSettingsSection: Int32, CaseIterable {
+     case voice
+     case mediaAndCamera
+     case stories
++    case settingsMenu
+ 
+     func title(inRussian: Bool) -> String {
+         switch self {
+@@ -24,6 +25,7 @@ enum LendicGramSettingsSection: Int32, CaseIterable {
+         case .voice: return inRussian ? "Голосовые" : "Voice Messages"
+         case .mediaAndCamera: return inRussian ? "Медиа и камера" : "Media and Camera"
+         case .stories: return inRussian ? "Истории" : "Stories"
++        case .settingsMenu: return inRussian ? "Пункты меню настроек" : "Settings Menu Items"
+         }
+     }
+ 
+@@ -39,6 +41,7 @@ enum LendicGramSettingsSection: Int32, CaseIterable {
+         case .voice: return "waveform"
+         case .mediaAndCamera: return "camera"
+         case .stories: return "camera.circle"
++        case .settingsMenu: return "checklist"
+         }
+     }
+ }
 diff --git a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
-index d2f3c173..8d557873 100644
+index d2f3c173..1a718cb8 100644
 --- a/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
 +++ b/submodules/TelegramUI/Components/Settings/LendicGramSettings/Sources/LendicGramSettingsController.swift
 @@ -51,12 +51,16 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
@@ -694,7 +874,70 @@ index d2f3c173..8d557873 100644
              case .lightMessageOutline:
                  FrostedTextBubbleSettings.setLightOutline(value)
              case .inlineButtonGlass:
-@@ -414,7 +434,7 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+@@ -202,6 +222,7 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+     }
+ 
+     enum Content: Equatable {
++        case menuVisibility(SettingsMenuVisibility.Item, Bool)
+         case search(query: String)
+         case sectionLink(LendicGramSettingsSection)
+         case sectionHeader(LendicGramSettingsSection)
+@@ -221,6 +242,8 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+                 return section
+             case let .toggle(option, _):
+                 return option.catalogSection
++            case .menuVisibility:
++                return .settingsMenu
+             case .surface:
+                 return .glass
+             case .tabSize, .tabMaterial:
+@@ -245,6 +268,7 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+                 case .right: return 106
+                 }
+             case .resetBackdropColors: return 107
++            case let .menuVisibility(item, _): return item.rawValue + 1
+             }
+         }
+ 
+@@ -286,6 +310,8 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+             return ItemListTextItem(presentationData: presentationData, text: .plain(self.title), sectionId: self.section)
+         case let .toggle(option, value):
+             return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.title, value: value, maximumNumberOfLines: 2, sectionId: self.section, style: .blocks, updated: option.update)
++        case let .menuVisibility(item, visible):
++            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.title, value: visible, maximumNumberOfLines: 2, sectionId: self.section, style: .blocks, updated: { SettingsMenuVisibility.setVisible(item, $0) })
+         case let .surface(mode, inRussian):
+             return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.title, label: messageSurfaceTitle(mode, inRussian: inRussian), sectionId: self.section, style: .blocks, action: {
+                 arguments.chooseOption(self.title, self.content)
+@@ -308,6 +334,19 @@ private struct LendicGramSettingsEntry: ItemListNodeEntry {
+     }
+ }
+ 
++private func settingsMenuItemTitle(_ item: SettingsMenuVisibility.Item, strings: PresentationStrings) -> String {
++    switch item {
++    case .myProfile: return strings.Settings_MyProfile
++    case .savedMessages: return strings.Settings_SavedMessages
++    case .recentCalls: return strings.CallSettings_RecentCalls
++    case .chatFolders: return strings.Settings_ChatFolders
++    case .appearance: return strings.Settings_Appearance
++    case .powerSaving: return strings.Settings_PowerSaving
++    case .language: return strings.Settings_AppLanguage
++    case .tips: return strings.Settings_Tips
++    }
++}
++
+ private func tabSizeTitle(_ size: TabBarSizeChoice, inRussian: Bool) -> String {
+     switch size {
+     case .compact: return inRussian ? "Компактная" : "Compact"
+@@ -368,7 +407,7 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+         let sheet = ActionSheetController(presentationData: presentation)
+         var choices: [ActionSheetItem] = [ActionSheetTextItem(title: title)]
+         switch content {
+-        case .search, .sectionLink, .sectionHeader, .noResults, .toggle, .resetBackdropColors:
++        case .search, .sectionLink, .sectionHeader, .noResults, .toggle, .resetBackdropColors, .menuVisibility:
+             return
+         case let .backdropColor(slot, _):
+             presentBackdropColor?(slot, title)
+@@ -414,7 +453,7 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
          DraftCharacterCounterSettings.signal,
          DoubleTapMessageEditSettings.signal,
          RoundVideoCameraSettings.signal,
@@ -703,16 +946,19 @@ index d2f3c173..8d557873 100644
          glassSettings,
          TabBarContactsVisibilitySettings.signal,
          CenteredChatHeaderSettings.signal,
-@@ -427,7 +447,7 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+@@ -425,9 +464,10 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+         folderSettings,
+         chatListHeaderSettings,
          ChatListBackdropSettings.signal,
++        SettingsMenuVisibility.signal,
          query.get()
      )
 -    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, showsExactLastSeen, glassSettings, hidesContactsTab, centeredChatHeader, chatListSettings, tabBarTitleSettings, tabBarSizing, tabBarMaterial, folderSettings, chatListHeaderSettings, chatListBackdrop, searchText -> (ItemListControllerState, (ItemListNodeState, Any)) in
-+    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, profileSettings, glassSettings, hidesContactsTab, centeredChatHeader, chatListSettings, tabBarTitleSettings, tabBarSizing, tabBarMaterial, folderSettings, chatListHeaderSettings, chatListBackdrop, searchText -> (ItemListControllerState, (ItemListNodeState, Any)) in
++    |> map { presentation, showsSeconds, showsExactCounts, stopsAfterVoiceMessage, showsDraftCount, editsOnDoubleTap, startsRoundVideoWithRearCamera, profileSettings, glassSettings, hidesContactsTab, centeredChatHeader, chatListSettings, tabBarTitleSettings, tabBarSizing, tabBarMaterial, folderSettings, chatListHeaderSettings, chatListBackdrop, hiddenMenuItems, searchText -> (ItemListControllerState, (ItemListNodeState, Any)) in
          let inRussian = presentation.strings.baseLanguageCode == "ru"
          let presentationData = ItemListPresentationData(presentation)
          let options: [(LendicGramSettingsEntry.Option, Bool)] = [
-@@ -437,7 +457,11 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+@@ -437,7 +477,11 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
              (.draftCharacterCounter, showsDraftCount),
              (.doubleTapMessageEdit, editsOnDoubleTap),
              (.startRoundVideoWithRearCamera, startsRoundVideoWithRearCamera),
@@ -725,3 +971,13 @@ index d2f3c173..8d557873 100644
              (.lightMessageOutline, glassSettings.1),
              (.dimmerGlass, glassSettings.2),
              (.keepGlassWhenHot, glassSettings.3),
+@@ -463,6 +507,9 @@ private func lendicGramSettingsController(context: AccountContext, section: Lend
+         var entries = options.map { option, value in
+             return LendicGramSettingsEntry(content: .toggle(option, value), title: option.title(inRussian: inRussian))
+         }
++        for item in SettingsMenuVisibility.Item.allCases {
++            entries.append(LendicGramSettingsEntry(content: .menuVisibility(item, !hiddenMenuItems.contains(item)), title: settingsMenuItemTitle(item, strings: presentation.strings)))
++        }
+         entries.append(LendicGramSettingsEntry(content: .surface(glassSettings.0, inRussian: inRussian), title: inRussian ? "Фон сообщений" : "Message Background"))
+         entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.width, isWidth: true, inRussian: inRussian), title: inRussian ? "Ширина нижней панели" : "Bottom Bar Width"))
+         entries.append(LendicGramSettingsEntry(content: .tabSize(tabBarSizing.height, isWidth: false, inRussian: inRussian), title: inRussian ? "Высота нижней панели" : "Bottom Bar Height"))
