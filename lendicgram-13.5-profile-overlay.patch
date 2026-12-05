@@ -11,6 +11,18 @@ index 079b109c..c7dc989b 100644
      <key>CFBundlePackageType</key>
      <string>APPL</string>
      <key>CFBundleSignature</key>
+diff --git a/build-system/example-configuration/variables.bzl b/build-system/example-configuration/variables.bzl
+index b7eabd3e..ffcde70c 100644
+--- a/build-system/example-configuration/variables.bzl
++++ b/build-system/example-configuration/variables.bzl
+@@ -10,6 +10,6 @@ telegram_app_specific_url_scheme = "tg"
+ telegram_premium_iap_product_id = "org.telegram.telegramPremium.monthly"
+ telegram_aps_environment = "production"
+ telegram_enable_siri = True
+-telegram_enable_icloud = True
++telegram_enable_icloud = False
+ telegram_enable_watch = True
+ telegram_has_widget_runtime_extension = False
 diff --git a/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift b/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift
 index 63039ccf..30d4a6d4 100644
 --- a/submodules/PasscodeCore/Sources/AccountManagerIntegration.swift
